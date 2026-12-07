@@ -2,7 +2,7 @@
   "name": "angular-code-quality-toolkit",
   "displayName": "Angular Code Quality Toolkit",
   "description": "Run ESLint, stylelint, knip and more on your Angular project from one sidebar: every finding lands in the Problems panel, with one-click install, auto-fix and quick fixes.",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "publisher": "arul1998",
   "icon": "assets/icon.png",
   "galleryBanner": {
@@ -225,6 +225,35 @@
         "command": "angularCodeQualityToolkit.ignoreDependency",
         "title": "Ignore dependency in depcheck results",
         "category": "Angular Code Quality"
+      },
+      {
+        "command": "angularCodeQualityToolkit.checkChanges",
+        "title": "Check changes",
+        "category": "Angular Code Quality",
+        "icon": "$(git-compare)"
+      },
+      {
+        "command": "angularCodeQualityToolkit.findingsShowChanges",
+        "title": "Show changed files only",
+        "category": "Angular Code Quality",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "angularCodeQualityToolkit.findingsShowAll",
+        "title": "Show all files",
+        "category": "Angular Code Quality",
+        "icon": "$(list-tree)"
+      },
+      {
+        "command": "angularCodeQualityToolkit.findingsRefresh",
+        "title": "Refresh findings",
+        "category": "Angular Code Quality",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "angularCodeQualityToolkit.openFinding",
+        "title": "Open finding",
+        "category": "Angular Code Quality"
       }
     ],
     "menus": {
@@ -348,6 +377,26 @@
         {
           "command": "angularCodeQualityToolkit.ignoreDependency",
           "when": "false"
+        },
+        {
+          "command": "angularCodeQualityToolkit.checkChanges",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "angularCodeQualityToolkit.findingsShowChanges",
+          "when": "workspaceFolderCount > 0 && angularCodeQuality.findingsScope != 'changes'"
+        },
+        {
+          "command": "angularCodeQualityToolkit.findingsShowAll",
+          "when": "workspaceFolderCount > 0 && angularCodeQuality.findingsScope == 'changes'"
+        },
+        {
+          "command": "angularCodeQualityToolkit.findingsRefresh",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "angularCodeQualityToolkit.openFinding",
+          "when": "false"
         }
       ],
       "view/title": [
@@ -415,6 +464,36 @@
           "command": "angularCodeQualityToolkit.exportHtmlReport",
           "when": "view == angularCodeQuality.tools",
           "group": "3_report@2"
+        },
+        {
+          "command": "angularCodeQualityToolkit.checkChanges",
+          "when": "view == angularCodeQuality.findings",
+          "group": "navigation@1"
+        },
+        {
+          "command": "angularCodeQualityToolkit.findingsShowChanges",
+          "when": "view == angularCodeQuality.findings && angularCodeQuality.findingsScope != 'changes'",
+          "group": "navigation@2"
+        },
+        {
+          "command": "angularCodeQualityToolkit.findingsShowAll",
+          "when": "view == angularCodeQuality.findings && angularCodeQuality.findingsScope == 'changes'",
+          "group": "navigation@2"
+        },
+        {
+          "command": "angularCodeQualityToolkit.findingsRefresh",
+          "when": "view == angularCodeQuality.findings",
+          "group": "navigation@3"
+        },
+        {
+          "command": "angularCodeQualityToolkit.runAllChecks",
+          "when": "view == angularCodeQuality.findings",
+          "group": "1_run@1"
+        },
+        {
+          "command": "angularCodeQualityToolkit.checkChanges",
+          "when": "view == angularCodeQuality.tools",
+          "group": "navigation@0"
         }
       ],
       "view/item/context": [
@@ -577,6 +656,11 @@
     "views": {
       "angularCodeQuality": [
         {
+          "id": "angularCodeQuality.findings",
+          "name": "Findings",
+          "contextualTitle": "Angular Code Quality"
+        },
+        {
           "id": "angularCodeQuality.tools",
           "name": "Tools",
           "contextualTitle": "Angular Code Quality"
@@ -588,6 +672,21 @@
         "view": "angularCodeQuality.tools",
         "contents": "Open your Angular project folder to check its code quality.\n[Open Folder](command:vscode.openFolder)",
         "when": "workspaceFolderCount == 0"
+      },
+      {
+        "view": "angularCodeQuality.findings",
+        "contents": "Open your Angular project folder to see its findings here.",
+        "when": "workspaceFolderCount == 0"
+      },
+      {
+        "view": "angularCodeQuality.findings",
+        "contents": "No problems in the files you changed.\n[Check changes](command:angularCodeQualityToolkit.checkChanges)\n[Show all files](command:angularCodeQualityToolkit.findingsShowAll)",
+        "when": "workspaceFolderCount > 0 && angularCodeQuality.findingsScope == 'changes'"
+      },
+      {
+        "view": "angularCodeQuality.findings",
+        "contents": "Problems from the checks show up here, grouped by file. Click one to jump to the line.\n[Check changes](command:angularCodeQualityToolkit.checkChanges)\n[Run all checks](command:angularCodeQualityToolkit.runAllChecks)",
+        "when": "workspaceFolderCount > 0 && angularCodeQuality.findingsScope != 'changes'"
       }
     ],
     "walkthroughs": [

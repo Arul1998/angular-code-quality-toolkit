@@ -4,6 +4,13 @@ All notable changes to the Angular Code Quality Toolkit extension are documented
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-07
+
+### Added
+
+- **Check changes.** New command (also the first button in the sidebar) that runs the checks and then shows the problems in the files you've changed in git: edited, staged and untracked files, plus everything changed since `angularCodeQuality.changedFilesBase` when it's set. It tells you when there's nothing to check or the folder isn't a git repository.
+- **Findings view.** A new **Findings** list in the Code Quality sidebar shows every problem grouped by file, with files that have errors first and problems in line order. Click a problem to open the file with that exact line and column selected. Switch between **changed files** and **all files** from the view's title bar; the Activity Bar badge shows how many problems the list holds. The list updates as checks run, when you save, and when you come back to the window (to pick up commits made elsewhere).
+
 ## [0.10.0] - 2026-12-07
 
 ### Changed

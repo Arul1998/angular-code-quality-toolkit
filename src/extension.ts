@@ -61,6 +61,8 @@ import {
   ToolViewState,
   ToolsTreeProvider,
 } from './sidebar';
+import { FindingsScope, Finding, describeGroups, groupFindingsByFile, countFindings } from './findingsGroups';
+import { FindingsTreeProvider, FolderFindings, openFinding } from './findingsView';
 
 const DIAGNOSTIC_SOURCE = 'Angular Code Quality';
 
@@ -668,7 +670,7 @@ function getChangedFiles(cwd: string): Promise<Set<string> | undefined> {
   const files = (async () => {
     const root = (await execGit(['rev-parse', '--show-toplevel'], cwd))?.trim();
     if (!root) {
-      logOnce(`no-git|${cwd}`, `"Only changed files" is on, but ${cwd} isn't a git repository — showing all files.`);
+      logOnce(`no-git|${cwd}`, `${cwd} isn't a git repository, so changed-file filtering is off there (showing all files).`);
       return undefined;
     }
     const base = getConfig().changedFilesBase;
@@ -1800,6 +1802,169 @@ function countAllFindings(cwd: string): number {
   return TOOL_KEYS.reduce((sum, key) => sum + countDiagnostics(key, cwd).count, 0);
 }
 
+// --- Findings view ------------------------------------------------------------
+
+const FINDINGS_VIEW_ID = 'angularCodeQuality.findings';
+const FINDINGS_SCOPE_KEY = 'angularCodeQuality.findingsScope';
+
+let findingsTree: FindingsTreeProvider | undefined;
+let findingsView: vscode.TreeView<unknown> | undefined;
+let findingsScope: FindingsScope = 'all';
+let findingsData: Promise<FolderFindings[]> = Promise.resolve([]);
+let findingsTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** Group every folder's findings by file, keeping only changed files in the "changes" scope. */
+async function computeFindings(): Promise<FolderFindings[]> {
+  const result: FolderFindings[] = [];
+  let notGit = false;
+  for (const folder of vscode.workspace.workspaceFolders ?? []) {
+    const cwd = folder.uri.fsPath;
+    const findings: Finding[] = [];
+    for (const tool of TOOL_KEYS) {
+      for (const issue of store.get(cwd, tool)) {
+        findings.push({ tool, issue });
+      }
+    }
+    let changed: Set<string> | undefined;
+    if (findingsScope === 'changes' && findings.length > 0) {
+      changed = await getChangedFiles(cwd);
+      notGit ||= changed === undefined;
+    }
+    result.push({ folder, groups: groupFindingsByFile(cwd, findings, { changed, caseInsensitive: CASE_INSENSITIVE_PATHS }) });
+  }
+
+  if (findingsView) {
+    const total = result.reduce((sum, f) => sum + countFindings(f.groups), 0);
+    const inScope = findingsScope === 'changes' ? ' in changed files' : '';
+    findingsView.badge = total > 0 ? { value: total, tooltip: `${pluralizeProblems(total)}${inScope}` } : undefined;
+    findingsView.description = findingsScope === 'changes' ? 'Changed files' : 'All files';
+    findingsView.message = notGit
+      ? "Not a git repository, so there are no changes to compare: showing every file's findings."
+      : undefined;
+  }
+  return result;
+}
+
+/** Recompute the Findings view now; resolves with the new data. */
+function refreshFindingsNow(): Promise<FolderFindings[]> {
+  if (findingsTimer) {
+    clearTimeout(findingsTimer);
+    findingsTimer = undefined;
+  }
+  findingsData = computeFindings();
+  findingsTree?.refresh();
+  return findingsData;
+}
+
+/** Recompute the Findings view soon (coalesces bursts of store changes during a run). */
+function scheduleFindingsRefresh(): void {
+  if (findingsTimer) {
+    clearTimeout(findingsTimer);
+  }
+  findingsTimer = setTimeout(() => {
+    findingsTimer = undefined;
+    void refreshFindingsNow();
+  }, 150);
+}
+
+async function setFindingsScope(scope: FindingsScope): Promise<void> {
+  findingsScope = scope;
+  await vscode.commands.executeCommand('setContext', FINDINGS_SCOPE_KEY, scope);
+  await extensionContext?.workspaceState.update(FINDINGS_SCOPE_KEY, scope);
+  await refreshFindingsNow();
+}
+
+/**
+ * "Check changes": run the selected checks, then show the findings in the files
+ * changed in git (edited, staged, untracked, plus commits since
+ * `changedFilesBase`), grouped by file in the Findings view.
+ */
+async function checkChanges(): Promise<void> {
+  const folder = await resolveFolder();
+  if (!folder) {
+    return;
+  }
+  const cwd = folder.uri.fsPath;
+  changedFilesCache.delete(cwd);
+  const changed = await getChangedFiles(cwd);
+  if (!changed) {
+    const choice = await vscode.window.showWarningMessage(
+      `Angular Code Quality: ${folder.name} isn't a git repository, so there are no changes to check.`,
+      'Run all checks'
+    );
+    if (choice) {
+      await runAllChecks();
+    }
+    return;
+  }
+  if (changed.size === 0) {
+    const base = getConfig().changedFilesBase.trim();
+    vscode.window.showInformationMessage(
+      `Angular Code Quality: no changed files${base ? ` (compared with ${base})` : ''}. Edit a file, or run all checks.`
+    );
+    return;
+  }
+  if (!(await ensureChecksAvailable(folder, false))) {
+    return;
+  }
+  const output = getOutputChannel(getConfig().revealOutput);
+  output.appendLine(`\n[Angular Code Quality] Checking changes (${changed.size} changed file${changed.size === 1 ? '' : 's'})…`);
+  await setFindingsScope('changes');
+
+  await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: 'Angular Code Quality: checking changes…', cancellable: true },
+    async (progress, token) => {
+      const run = await runSelectedChecks(folder, progress, token);
+      if (run.superseded) {
+        return;
+      }
+      if (!run.completed) {
+        vscode.window.showWarningMessage('Angular Code Quality — check canceled (partial results).');
+        return;
+      }
+      await recordHealthSnapshot(folder);
+      refreshHealthPanel();
+
+      const data = await refreshFindingsNow();
+      const groups = data.find((f) => f.folder.uri.toString() === folder.uri.toString())?.groups ?? [];
+      const notRun = run.selection.run.filter((k) => {
+        const count = run.counts.get(k);
+        return count !== undefined && count < 0 && count !== RUN_SUPERSEDED;
+      });
+      const notRunNote = notRun.length > 0 ? ` Not run: ${notRun.map((k) => getTool(k).label).join(', ')} (see output).` : '';
+      const summary =
+        groups.length > 0
+          ? `Angular Code Quality — ${describeGroups(groups)} you changed.${notRunNote}`
+          : `Angular Code Quality — no problems in your changed files.${notRunNote}`;
+      output.appendLine(`[Angular Code Quality] ${summary.replace('Angular Code Quality — ', '')}`);
+      if (groups.length > 0) {
+        void vscode.commands.executeCommand(`${FINDINGS_VIEW_ID}.focus`);
+      }
+      void vscode.window.showInformationMessage(summary);
+    }
+  );
+}
+
+/** The Findings tree's click target: [uri, startLine, startColumn, endLine?, endColumn?] (0-based). */
+async function openFindingCommand(...args: unknown[]): Promise<void> {
+  const [uri, startLine, startColumn, endLine, endColumn] = args;
+  const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+  if (!(uri instanceof vscode.Uri) || !isNum(startLine) || !isNum(startColumn)) {
+    return;
+  }
+  try {
+    await openFinding(
+      uri,
+      startLine,
+      startColumn,
+      isNum(endLine) ? endLine : startLine,
+      isNum(endColumn) ? endColumn : startColumn
+    );
+  } catch (err) {
+    vscode.window.showErrorMessage(`Angular Code Quality: couldn't open ${uri.fsPath}: ${String(err)}`);
+  }
+}
+
 // --- Run on save ------------------------------------------------------------
 
 /** Coalesce rapid saves (e.g. Save All, formatters re-saving) into one run. */
@@ -2231,6 +2396,7 @@ export function activate(context: vscode.ExtensionContext): void {
         syncCollection(tool);
       }
       updateSummaryStatusBar();
+      scheduleFindingsRefresh();
     })
   );
 
@@ -2250,6 +2416,17 @@ export function activate(context: vscode.ExtensionContext): void {
     treeDataProvider: toolsTree,
   });
   context.subscriptions.push(toolsTree, toolsView);
+
+  // Sidebar: the "Findings" tree — problems grouped by file, click to open the line.
+  findingsScope = context.workspaceState.get<FindingsScope>(FINDINGS_SCOPE_KEY) === 'changes' ? 'changes' : 'all';
+  void vscode.commands.executeCommand('setContext', FINDINGS_SCOPE_KEY, findingsScope);
+  findingsTree = new FindingsTreeProvider(() => findingsData);
+  findingsView = vscode.window.createTreeView(FINDINGS_VIEW_ID, {
+    treeDataProvider: findingsTree,
+    showCollapseAll: true,
+  }) as vscode.TreeView<unknown>;
+  context.subscriptions.push(findingsTree, findingsView);
+  void refreshFindingsNow();
 
   const cmd = (id: string, fn: (...args: unknown[]) => unknown): vscode.Disposable =>
     vscode.commands.registerCommand(`angularCodeQualityToolkit.${id}`, fn);
@@ -2281,6 +2458,14 @@ export function activate(context: vscode.ExtensionContext): void {
     cmd('fixStylelint', () => fixTool('stylelint')),
     cmd('addEslintToAngular', () => addEslintToAngular()),
     cmd('runAllChecks', () => runAllChecks()),
+    cmd('checkChanges', () => checkChanges()),
+    cmd('openFinding', openFindingCommand),
+    cmd('findingsShowChanges', () => setFindingsScope('changes')),
+    cmd('findingsShowAll', () => setFindingsScope('all')),
+    cmd('findingsRefresh', () => {
+      changedFilesCache.clear();
+      return refreshFindingsNow();
+    }),
     cmd('clearDiagnostics', () => clearAllDiagnostics()),
     cmd('selectProject', () => selectAngularProject()),
     cmd('setupTools', () => setupTools()),
@@ -2340,6 +2525,24 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
     // Run-on-save: re-run the relevant tool(s) when a file is saved (opt-in).
     vscode.workspace.onDidSaveTextDocument(handleDidSave),
+    // A save can add a file to (or drop it from) the changed set.
+    vscode.workspace.onDidSaveTextDocument((doc) => {
+      if (findingsScope === 'changes') {
+        const folder = vscode.workspace.getWorkspaceFolder(doc.uri);
+        if (folder) {
+          changedFilesCache.delete(folder.uri.fsPath);
+        }
+        scheduleFindingsRefresh();
+      }
+    }),
+    // Commits / checkouts made outside the editor: re-check when the window regains focus.
+    vscode.window.onDidChangeWindowState((state) => {
+      if (state.focused && findingsScope === 'changes') {
+        changedFilesCache.clear();
+        scheduleFindingsRefresh();
+      }
+    }),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => scheduleFindingsRefresh()),
     // Multi-root: the sidebar follows the folder of the file being edited.
     vscode.window.onDidChangeActiveTextEditor((editor) => {
       const folder = editor && vscode.workspace.getWorkspaceFolder(editor.document.uri);
@@ -2352,6 +2555,7 @@ export function activate(context: vscode.ExtensionContext): void {
         changedFilesCache.clear();
         toolsTree?.refresh();
         updateViewDescription();
+        scheduleFindingsRefresh();
       }
     })
   );
@@ -2424,6 +2628,12 @@ export function deactivate(): void {
   installStates.clear();
   currentFolder = undefined;
   toolsTree = undefined;
+  if (findingsTimer) {
+    clearTimeout(findingsTimer);
+    findingsTimer = undefined;
+  }
+  findingsTree = undefined;
+  findingsView = undefined;
   toolsView = undefined;
   extensionContext = undefined;
 }

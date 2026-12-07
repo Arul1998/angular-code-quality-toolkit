@@ -1,4 +1,7 @@
 import * as assert from 'assert';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import * as vscode from 'vscode';
 
 const EXTENSION_ID = 'arul1998.angular-code-quality-toolkit';
@@ -6,6 +9,11 @@ const EXTENSION_ID = 'arul1998.angular-code-quality-toolkit';
 // The commands the extension contributes (must match package.json).
 const CONTRIBUTED_COMMANDS = [
   'angularCodeQualityToolkit.runDepcheck',
+  'angularCodeQualityToolkit.checkChanges',
+  'angularCodeQualityToolkit.openFinding',
+  'angularCodeQualityToolkit.findingsShowChanges',
+  'angularCodeQualityToolkit.findingsShowAll',
+  'angularCodeQualityToolkit.findingsRefresh',
   'angularCodeQualityToolkit.runTsPrune',
   'angularCodeQualityToolkit.runEslint',
   'angularCodeQualityToolkit.runStylelint',
@@ -79,6 +87,7 @@ suite('Angular Code Quality Toolkit — integration', () => {
     const contributes = vscode.extensions.getExtension(EXTENSION_ID)!.packageJSON.contributes;
     const views = contributes.views?.angularCodeQuality ?? [];
     assert.ok(views.some((v: { id: string }) => v.id === 'angularCodeQuality.tools'));
+    assert.ok(views.some((v: { id: string }) => v.id === 'angularCodeQuality.findings'));
     assert.ok(
       (contributes.walkthroughs ?? []).some((w: { id: string }) => w.id === 'gettingStarted')
     );
@@ -97,6 +106,35 @@ suite('Angular Code Quality Toolkit — integration', () => {
       await assert.doesNotReject(
         Promise.resolve(vscode.commands.executeCommand(command, 'not-a-tool'))
       );
+    }
+  });
+
+  test('openFinding opens the file with the finding selected', async () => {
+    await vscode.extensions.getExtension(EXTENSION_ID)!.activate();
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'acq-itest-')), 'a.component.ts');
+    fs.writeFileSync(file, ['line 1', 'line 2', '  const value = 1;', 'line 4'].join('\n'));
+    await vscode.commands.executeCommand('angularCodeQualityToolkit.openFinding', vscode.Uri.file(file), 2, 2, 2, 7);
+    const editor = vscode.window.activeTextEditor;
+    assert.ok(editor, 'an editor should be open');
+    assert.strictEqual(editor!.document.uri.fsPath.toLowerCase(), file.toLowerCase());
+    assert.deepStrictEqual(
+      [editor!.selection.start.line, editor!.selection.start.character, editor!.selection.end.character],
+      [2, 2, 7]
+    );
+    // Out-of-range positions are clamped rather than rejected; junk arguments are ignored.
+    await assert.doesNotReject(
+      Promise.resolve(vscode.commands.executeCommand('angularCodeQualityToolkit.openFinding', vscode.Uri.file(file), 99, 99))
+    );
+    await assert.doesNotReject(
+      Promise.resolve(vscode.commands.executeCommand('angularCodeQualityToolkit.openFinding', 'nope', 'x'))
+    );
+    await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+  });
+
+  test('findings scope toggles and refresh run without throwing', async () => {
+    await vscode.extensions.getExtension(EXTENSION_ID)!.activate();
+    for (const command of ['findingsShowChanges', 'findingsRefresh', 'findingsShowAll']) {
+      await assert.doesNotReject(Promise.resolve(vscode.commands.executeCommand(`angularCodeQualityToolkit.${command}`)));
     }
   });
 

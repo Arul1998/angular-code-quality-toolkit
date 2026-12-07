@@ -14,8 +14,8 @@ It works in **VS Code**, **Cursor**, **Windsurf**, **VSCodium** and **Gitpod**. 
 
 1. **Open your Angular project** in VS Code. The extension starts by itself.
 2. **Install the tools.** If some are missing, a message offers to install them. Just click **Install…**.
-3. **Click the shield icon** 🛡️ in the left sidebar, then press **Run all checks** (▶▶).
-4. **Open the Problems panel** (`View → Problems`) and click any problem to jump to it.
+3. **Click the shield icon** 🛡️ in the left sidebar, then press **Check changes** to check the files you've changed, or **Run all checks** (▶▶) for everything.
+4. **Click a problem in the Findings list** (or in the Problems panel) to jump to the exact line.
 
 That's it. For a guided tour, open the Command Palette (`Ctrl+Shift+P`) and run **Angular Code Quality: Get started**.
 
@@ -38,7 +38,20 @@ The extension doesn't include these tools. It uses the ones in your project, so 
 
 ## The sidebar
 
-Click the **shield icon** 🛡️ in the left sidebar. You'll see one row for each tool:
+Click the **shield icon** 🛡️ in the left sidebar. It has two lists.
+
+### Findings
+
+Every problem the checks found, **grouped by file**. Files with errors come first. Expand a file and **click a problem to open the file at that exact line**.
+
+- **Check changes** (the compare button at the top) runs the checks and then shows only the files you've changed in git: edited, staged and new files. If you set `angularCodeQuality.changedFilesBase` (for example `origin/main`), files changed on your branch count too.
+- Switch between **changed files** and **all files** with the button next to it. The number on the shield icon is how many problems the list shows.
+
+This is the quickest way to keep your own work clean before you commit.
+
+### Tools
+
+One row for each tool:
 
 - ✅ **clean**: no problems found
 - ⚠️ **5 problems**: see them in the Problems panel
