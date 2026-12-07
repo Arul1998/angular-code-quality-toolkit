@@ -14,3 +14,4 @@ package-lock.json
 .github/**
 assets/angular-code-quality-icon.png
 assets/demo.gif
+assets/icon.svg

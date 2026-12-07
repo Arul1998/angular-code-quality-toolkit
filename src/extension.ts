@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { execFile, spawn } from 'child_process';
+import { execFile } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import {
@@ -7,31 +7,11 @@ import {
   IssueSeverity,
   ToolKey,
   buildDiagnosticShape,
-  parseDepcheckOutput,
-  parseTsPruneOutput,
-  parseEslintOutput,
-  parseStylelintOutput,
-  parseKnipOutput,
-  parseMadgeOutput,
-  ANGULAR_IMPLICIT_PATTERNS,
   DIAGNOSTIC_SOURCES,
   formatProblemSummary,
 } from './diagnostics';
-import {
-  PackageManager,
-  detectPackageManager,
-  binRunner,
-  scriptCommand,
-  addDevCommand,
-} from './packageManager';
-import {
-  AngularProject,
-  parseAngularJson,
-  defaultProject,
-  styleGlobsForProject,
-  templateGlobsForProject,
-  sourceDirForProject,
-} from './angularWorkspace';
+import { PackageManager, binRunner, addDevCommand } from './packageManager';
+import { AngularProject, defaultProject } from './angularWorkspace';
 import { toolsForSavedFile } from './runOnSave';
 import {
   UNUSED_DEPENDENCY_PREFIX,
@@ -53,7 +33,6 @@ import {
   snapshotFindings,
   topFiles,
 } from './health';
-import { SourceFile, analyzeAngular } from './angularAnalyzer';
 import {
   DEFAULT_STYLELINT_CONFIG,
   InstallState,
@@ -61,13 +40,20 @@ import {
   TOOLS,
   TOOL_KEYS,
   CheckSelection,
-  detectInstallState,
   getTool,
   isToolKey,
   missingRecommended,
   selectChecks,
 } from './tools';
 import { RunRegistry } from './runRegistry';
+import { FindingsStore, ScanTicket } from './findingsStore';
+import { isToolMissing, spawnCommand } from './engine/process';
+import { CliToolKey, FileFixToolKey, PlanSettings, ToolPlan, buildToolPlan, fileFixPlan } from './engine/plans';
+import { MAX_SOURCE_FILES, detectToolInstall, executePlan, scanAngular } from './engine/runner';
+import {
+  readAngularWorkspace as readAngularWorkspaceFromDisk,
+  resolvePackageManager as resolvePackageManagerFromDisk,
+} from './engine/workspace';
 import {
   INSTALL_TOOL_COMMAND,
   RUN_TOOL_COMMAND,
@@ -83,11 +69,20 @@ const RUN_FAILED = -1;
 /** A run that was replaced by a newer run of the same tool (its results were discarded). */
 const RUN_SUPERSEDED = -2;
 
+/** Paths compare case-insensitively on Windows and macOS (default filesystems). */
+const CASE_INSENSITIVE_PATHS = process.platform === 'win32' || process.platform === 'darwin';
+
 /**
- * One diagnostic collection per tool so results accumulate instead of
- * overwriting each other, and each tool's results can be cleared/updated
- * independently. `ToolKey` and the per-tool `source` strings live in the pure
- * `diagnostics` module so they can be unit-tested without the vscode API.
+ * Current findings per folder and tool: the one source every view reads. Runs
+ * commit through scan tickets, so a canceled or superseded run can never
+ * overwrite the results of a newer one.
+ */
+const store = new FindingsStore(CASE_INSENSITIVE_PATHS);
+
+/**
+ * One diagnostic collection per tool, mirrored from `store` (see
+ * `syncCollection`). Separate collections keep each tool's entries apart in the
+ * Problems panel and never touch diagnostics from other extensions.
  */
 const collections = new Map<ToolKey, vscode.DiagnosticCollection>();
 let outputChannel: vscode.OutputChannel | undefined;
@@ -121,8 +116,6 @@ const notifiedFailure = new Set<ToolKey>();
 const baselineHidden = new Map<string, number>();
 /** Folders being baselined right now: their runs must publish unfiltered results. */
 const unfilteredFolders = new Set<string>();
-/** Paths compare case-insensitively on Windows and macOS (default filesystems). */
-const CASE_INSENSITIVE_PATHS = process.platform === 'win32' || process.platform === 'darwin';
 /** One-time notes (e.g. "not a git repo") so background runs don't repeat them. */
 const loggedOnce = new Set<string>();
 
@@ -179,32 +172,32 @@ function getConfig(): ToolkitConfig {
 }
 
 /** Resolve the package manager: honor the explicit setting, else detect from lockfiles. */
-async function resolvePackageManager(cwd: string): Promise<PackageManager> {
-  const { packageManager } = getConfig();
-  if (packageManager !== 'auto') {
-    return packageManager;
-  }
-  const has = async (name: string): Promise<boolean> =>
-    pathExists(vscode.Uri.file(path.join(cwd, name)));
-  return detectPackageManager({
-    npm: (await has('package-lock.json')) || (await has('npm-shrinkwrap.json')),
-    yarn: await has('yarn.lock'),
-    pnpm: await has('pnpm-lock.yaml'),
-    bun: (await has('bun.lockb')) || (await has('bun.lock')),
-  });
+function resolvePackageManager(cwd: string): Promise<PackageManager> {
+  return resolvePackageManagerFromDisk(cwd, getConfig().packageManager);
 }
 
-async function readAngularWorkspace(cwd: string) {
-  const content = await readFileText(vscode.Uri.file(path.join(cwd, 'angular.json')));
-  return content ? parseAngularJson(content) : null;
+function readAngularWorkspace(cwd: string) {
+  return readAngularWorkspaceFromDisk(cwd);
+}
+
+/** The settings the engine needs to plan a tool's command. */
+function planSettings(): PlanSettings {
+  const c = getConfig();
+  return {
+    tsconfigPath: c.tsconfigPath,
+    tsconfigPathExplicit: isConfigExplicitlySet('tsPrune.tsconfigPath'),
+    stylelintGlobs: c.stylelintGlobs,
+    stylelintGlobsExplicit: isConfigExplicitlySet('stylelint.globs'),
+    templateGlobs: c.templateGlobs,
+    templateGlobsExplicit: isConfigExplicitlySet('template.globs'),
+    eslintUseJson: c.eslintUseJson,
+    stylelintUseJson: c.stylelintUseJson,
+    depcheckIgnoreAngularImplicit: c.depcheckIgnoreAngularImplicit,
+    depcheckIgnores: c.depcheckIgnores,
+  };
 }
 
 // --- Install detection -------------------------------------------------------
-
-/** Is `key`'s package installed for the project at `cwd`? Checks node_modules, no spawning. */
-function detectToolInstall(cwd: string, key: ToolKey): InstallState {
-  return detectInstallState(cwd, getTool(key).detectPackage, (p) => fs.existsSync(p));
-}
 
 function installStateFn(cwd: string): (key: ToolKey) => InstallState {
   const cache = new Map<ToolKey, InstallState>();
@@ -401,11 +394,6 @@ function getOutputChannel(reveal: boolean): vscode.OutputChannel {
   return outputChannel;
 }
 
-/** Quote a value coming from user settings so paths/globs with spaces survive the shell. */
-function shellArg(value: string): string {
-  return `"${value.replace(/"/g, '\\"')}"`;
-}
-
 async function readFileText(uri: vscode.Uri): Promise<string | undefined> {
   try {
     const buffer = await vscode.workspace.fs.readFile(uri);
@@ -422,100 +410,6 @@ async function pathExists(uri: vscode.Uri): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-function isInsideFolder(cwd: string, file: string): boolean {
-  const rel = path.relative(cwd, file);
-  return !rel.startsWith('..') && !path.isAbsolute(rel);
-}
-
-interface ToolResult {
-  stdout: string;
-  stderr: string;
-  code: number | null;
-  canceled: boolean;
-  spawnError?: Error;
-}
-
-/** Run a shell command, streaming output. Cancellable via the token. */
-function spawnCommand(
-  command: string,
-  cwd: string,
-  output: vscode.OutputChannel,
-  token: vscode.CancellationToken
-): Promise<ToolResult> {
-  return new Promise((resolve) => {
-    let stdout = '';
-    let stderr = '';
-    let canceled = false;
-
-    // On Unix, run in a new process group so we can signal the whole tree (the
-    // shell plus its npx/node grandchildren) on cancel. `detached` has different
-    // semantics on Windows, where we use taskkill instead.
-    const isWindows = process.platform === 'win32';
-    const child = spawn(command, { cwd, shell: true, detached: !isWindows });
-
-    const kill = (): void => {
-      canceled = true;
-      if (!child.pid) {
-        return;
-      }
-      // With shell:true the direct child is the shell (cmd.exe / sh); the real
-      // CLI runs as a grandchild, so killing only the child leaks the CLI.
-      if (isWindows) {
-        spawn('taskkill', ['/pid', String(child.pid), '/T', '/F']);
-      } else {
-        try {
-          process.kill(-child.pid, 'SIGTERM');
-        } catch {
-          child.kill();
-        }
-      }
-    };
-    if (token.isCancellationRequested) {
-      kill();
-    }
-    const cancelSub = token.onCancellationRequested(kill);
-
-    child.stdout?.on('data', (data: Buffer) => {
-      const s = data.toString();
-      stdout += s;
-      output.append(s);
-    });
-    child.stderr?.on('data', (data: Buffer) => {
-      const s = data.toString();
-      stderr += s;
-      output.append(s);
-    });
-    child.on('error', (err: Error) => {
-      cancelSub.dispose();
-      resolve({ stdout, stderr, code: null, canceled, spawnError: err });
-    });
-    child.on('close', (code: number | null) => {
-      cancelSub.dispose();
-      resolve({ stdout, stderr, code, canceled });
-    });
-  });
-}
-
-/**
- * Fallback heuristic for "the CLI failed to launch" when the node_modules
- * preflight couldn't tell (Yarn PnP, a lint script wrapping another tool, …).
- */
-function isToolMissing(result: ToolResult): boolean {
-  if (result.spawnError) {
-    return true;
-  }
-  if (result.code === 127) {
-    return true;
-  }
-  const combined = `${result.stderr}\n${result.stdout}`.toLowerCase();
-  return (
-    combined.includes('is not recognized as an internal') ||
-    combined.includes('command not found') ||
-    combined.includes('could not determine executable to run') ||
-    combined.includes('npm error could not determine')
-  );
 }
 
 /**
@@ -539,37 +433,37 @@ function toDiagnostic(
 }
 
 /**
- * Replace a tool's diagnostics for one workspace folder. Every previous entry of
- * this tool under `cwd` is dropped (so a file that is now clean loses its stale
- * findings), entries for other folders are kept, and the new ones are applied.
+ * Mirror the store's findings for one tool (all folders) into its diagnostic
+ * collection. URIs that no longer have findings are removed, so a file that is
+ * now clean loses its stale squiggles.
  */
-function applyDiagnostics(
-  collection: vscode.DiagnosticCollection,
-  toolKey: ToolKey,
-  issues: ParsedIssue[],
-  cwd: string
-): void {
+function syncCollection(toolKey: ToolKey): void {
+  const collection = collections.get(toolKey);
+  if (!collection) {
+    return;
+  }
   const byUri = new Map<string, vscode.Diagnostic[]>();
-  for (const issue of issues) {
-    let uri: vscode.Uri;
-    let diagnostic: vscode.Diagnostic;
-    try {
-      ({ uri, diagnostic } = toDiagnostic(issue, toolKey));
-    } catch {
-      // A single unrepresentable issue (e.g. an unusable file path) must not
-      // sink the whole batch.
-      continue;
+  for (const folder of store.folders()) {
+    for (const issue of store.get(folder, toolKey)) {
+      let uri: vscode.Uri;
+      let diagnostic: vscode.Diagnostic;
+      try {
+        ({ uri, diagnostic } = toDiagnostic(issue, toolKey));
+      } catch {
+        // A single unrepresentable issue (e.g. an unusable file path) must not
+        // sink the whole batch.
+        continue;
+      }
+      const key = uri.toString();
+      const list = byUri.get(key) ?? [];
+      list.push(diagnostic);
+      byUri.set(key, list);
     }
-    const key = uri.toString();
-    const list = byUri.get(key) ?? [];
-    list.push(diagnostic);
-    byUri.set(key, list);
   }
   const entries: [vscode.Uri, vscode.Diagnostic[] | undefined][] = [];
-  // `set(entries)` only touches the listed URIs, so explicitly clear this
-  // folder's previous entries that no longer have findings.
+  // `set(entries)` only touches the listed URIs, so explicitly clear the rest.
   collection.forEach((uri) => {
-    if (isInsideFolder(cwd, uri.fsPath) && !byUri.has(uri.toString())) {
+    if (!byUri.has(uri.toString())) {
       entries.push([uri, undefined]);
     }
   });
@@ -577,45 +471,16 @@ function applyDiagnostics(
     entries.push([vscode.Uri.parse(uriStr), diagnostics]);
   }
   collection.set(entries);
-  updateSummaryStatusBar();
 }
 
-/** Drop the given tools' diagnostics for one folder (other folders are untouched). */
+/** Drop the given tools' findings for one folder (other folders are untouched). */
 function clearFolderDiagnostics(cwd: string, keys: readonly ToolKey[]): void {
-  for (const key of keys) {
-    const collection = collections.get(key);
-    if (!collection) {
-      continue;
-    }
-    const stale: vscode.Uri[] = [];
-    collection.forEach((uri) => {
-      if (isInsideFolder(cwd, uri.fsPath)) {
-        stale.push(uri);
-      }
-    });
-    for (const uri of stale) {
-      collection.delete(uri);
-    }
-  }
-  updateSummaryStatusBar();
+  store.clear(cwd, keys);
 }
 
 /** Findings (and how many are errors) for a tool, optionally limited to one folder. */
 function countDiagnostics(key: ToolKey, cwd?: string): { count: number; errors: number } {
-  let count = 0;
-  let errors = 0;
-  collections.get(key)?.forEach((uri, diagnostics) => {
-    if (cwd && !isInsideFolder(cwd, uri.fsPath)) {
-      return;
-    }
-    count += diagnostics.length;
-    for (const d of diagnostics) {
-      if (d.severity === vscode.DiagnosticSeverity.Error) {
-        errors++;
-      }
-    }
-  });
-  return { count, errors };
+  return store.count(key, cwd);
 }
 
 function toolViewState(key: ToolKey): ToolViewState {
@@ -860,22 +725,24 @@ async function filterIssues(
 }
 
 /**
- * Last step of every run: filter, publish to the Problems panel, update status,
- * and report. Returns the number of findings shown, or RUN_SUPERSEDED when a
- * newer run of the tool started while filtering (its results win).
+ * Last step of every run: filter, commit to the store (which refreshes the
+ * Problems panel and every view), update status, and report. Returns the number
+ * of findings shown, or the store's reason for refusing the commit: a newer run
+ * of the tool started ('superseded') or this run was canceled ('canceled').
  */
 async function publishIssues(
   folder: vscode.WorkspaceFolder,
-  toolKey: ToolKey,
+  ticket: ScanTicket,
   issues: ParsedIssue[],
-  presentation: { label: string; noun: string; quiet: boolean; isCurrent: () => boolean }
-): Promise<number> {
+  presentation: { label: string; noun: string; quiet: boolean }
+): Promise<number | 'superseded' | 'canceled'> {
   const cwd = folder.uri.fsPath;
+  const toolKey = ticket.tool;
   const filtered = await filterIssues(folder, toolKey, issues);
-  if (!presentation.isCurrent()) {
-    return RUN_SUPERSEDED;
+  const committed = store.commit(ticket, filtered.kept);
+  if (committed !== 'committed') {
+    return committed;
   }
-  applyDiagnostics(collections.get(toolKey)!, toolKey, filtered.kept, cwd);
   baselineHidden.set(`${cwd}|${toolKey}`, filtered.baselineHidden);
   notifiedFailure.delete(toolKey);
   notifiedMissing.delete(toolKey);
@@ -911,37 +778,86 @@ interface RunContext {
   token?: vscode.CancellationToken;
 }
 
-interface RunOptions extends RunContext {
-  label: string;
-  command: string;
-  toolKey: ToolKey;
-  noun: string;
-  parse: (raw: string, result: ToolResult) => ParsedIssue[];
-  /** Optional install hint shown when the underlying tool is missing. */
-  installHint?: string;
-  /** Optional inspection of raw output for extra, tool-specific notifications. */
-  onRaw?: (raw: string, result: ToolResult) => void;
-  /** Package manager used to build the command (logged for transparency). */
-  packageManager?: PackageManager;
+/** Bridge a vscode cancellation token to the engine's AbortSignal. */
+function abortSignalFor(token: vscode.CancellationToken): { signal: AbortSignal; dispose(): void } {
+  const controller = new AbortController();
+  if (token.isCancellationRequested) {
+    controller.abort();
+  }
+  const sub = token.onCancellationRequested(() => controller.abort());
+  return { signal: controller.signal, dispose: () => sub.dispose() };
 }
 
 /**
- * Shared execution + reporting pipeline for a single tool run. Returns the issue
- * count, RUN_FAILED, or RUN_SUPERSEDED (a newer run of the same tool in the same
- * folder started, so this one was canceled and its results discarded).
+ * The editor side of one tool run: a cancellation source fed by the caller's
+ * token, the per-tool run guard (a newer run cancels this one), and a store
+ * ticket (so this run's results only land if nothing newer started and it
+ * wasn't canceled).
  */
-async function runTool(options: RunOptions): Promise<number> {
-  const { folder, toolKey } = options;
+function beginRun(cwd: string, toolKey: ToolKey, external?: vscode.CancellationToken) {
+  const cts = new vscode.CancellationTokenSource();
+  const externalSub = external?.onCancellationRequested(() => cts.cancel());
+  if (external?.isCancellationRequested) {
+    cts.cancel();
+  }
+  const handle = runRegistry.begin(`${cwd}|${toolKey}`, () => cts.cancel());
+  const ticket = store.beginScan(cwd, toolKey);
+  const cancelSub = cts.token.onCancellationRequested(() => store.cancel(ticket));
+  if (cts.token.isCancellationRequested) {
+    store.cancel(ticket);
+  }
+  return {
+    cts,
+    handle,
+    ticket,
+    dispose(): void {
+      handle.end();
+      cancelSub.dispose();
+      externalSub?.dispose();
+      cts.dispose();
+    },
+  };
+}
+
+/** Show progress for a non-quiet run (cancellable), or just run it. */
+function withRunProgress<T>(
+  label: string,
+  quiet: boolean,
+  cts: vscode.CancellationTokenSource,
+  task: () => Promise<T>
+): Thenable<T> {
+  if (quiet) {
+    return task();
+  }
+  return vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: `Angular Code Quality: ${label}…`, cancellable: true },
+    (_progress, token) => {
+      const sub = token.onCancellationRequested(() => cts.cancel());
+      return task().finally(() => sub.dispose());
+    }
+  );
+}
+
+/**
+ * Shared execution + reporting pipeline for a single CLI tool run. The engine
+ * runs the command; this layer owns output, progress, notifications and
+ * cancellation. Returns the issue count, RUN_FAILED, or RUN_SUPERSEDED (a newer
+ * run of the same tool in the same folder started, so this one was canceled and
+ * its results discarded).
+ */
+async function runTool(ctx: RunContext, plan: ToolPlan): Promise<number> {
+  const { folder } = ctx;
+  const { toolKey, label } = plan;
   const cwd = folder.uri.fsPath;
-  const quiet = options.quiet ?? false;
+  const quiet = ctx.quiet ?? false;
   const output = getOutputChannel(getConfig().revealOutput);
   const previousStatus = runStatus.get(toolKey) ?? 'idle';
 
   // Preflight: if node_modules clearly lacks the tool, say so without spawning
   // (fast, and doesn't depend on the OS language of shell error messages).
   if (detectToolInstall(cwd, toolKey) === 'missing') {
-    const hint = options.installHint ? ` ${options.installHint}` : '';
-    output.appendLine(`\n[Angular Code Quality] ${options.label} is not installed in ${cwd}.${hint}`);
+    const hint = plan.installHint ? ` ${plan.installHint}` : '';
+    output.appendLine(`\n[Angular Code Quality] ${label} is not installed in ${cwd}.${hint}`);
     if (folder === currentFolder) {
       installStates.set(toolKey, 'missing');
     }
@@ -950,67 +866,54 @@ async function runTool(options: RunOptions): Promise<number> {
     return RUN_FAILED;
   }
 
-  output.appendLine(`\n> ${options.command}`);
-  const pmNote = options.packageManager ? ` (package manager: ${options.packageManager})` : '';
-  output.appendLine(`Running in ${cwd}${pmNote} ...`);
+  output.appendLine(`\n> ${plan.command}`);
+  output.appendLine(`Running in ${cwd} (package manager: ${plan.packageManager}) ...`);
 
-  const cts = new vscode.CancellationTokenSource();
-  const externalSub = options.token?.onCancellationRequested(() => cts.cancel());
-  if (options.token?.isCancellationRequested) {
-    cts.cancel();
-  }
-  const handle = runRegistry.begin(`${cwd}|${toolKey}`, () => cts.cancel());
+  const run = beginRun(cwd, toolKey, ctx.token);
   setRunStatus(toolKey, 'running');
+  const canceled = (): number => {
+    output.appendLine('\n[Angular Code Quality] Canceled.');
+    setRunStatus(toolKey, previousStatus === 'running' ? 'idle' : previousStatus);
+    return RUN_FAILED;
+  };
+  const superseded = (): number => {
+    // A newer run of this tool owns the status and the Problems panel now.
+    output.appendLine(`\n[Angular Code Quality] ${label}: restarted by a newer run.`);
+    return RUN_SUPERSEDED;
+  };
 
   try {
-    const result = quiet
-      ? await spawnCommand(options.command, cwd, output, cts.token)
-      : await vscode.window.withProgress(
-          {
-            location: vscode.ProgressLocation.Notification,
-            title: `Angular Code Quality: ${options.label}…`,
-            cancellable: true,
-          },
-          (_progress, token) => {
-            const sub = token.onCancellationRequested(() => cts.cancel());
-            return spawnCommand(options.command, cwd, output, cts.token).finally(() => sub.dispose());
-          }
-        );
+    const abort = abortSignalFor(run.cts.token);
+    const outcome = await withRunProgress(label, quiet, run.cts, () =>
+      executePlan(plan, cwd, { signal: abort.signal, onOutput: (s) => output.append(s) }).finally(() =>
+        abort.dispose()
+      )
+    );
 
-    if (!handle.isCurrent()) {
-      // A newer run of this tool owns the status and the Problems panel now.
-      output.appendLine(`\n[Angular Code Quality] ${options.label}: restarted by a newer run.`);
-      return RUN_SUPERSEDED;
+    if (!run.handle.isCurrent() || store.status(run.ticket) === 'superseded') {
+      return superseded();
     }
-
-    if (result.canceled) {
-      output.appendLine('\n[Angular Code Quality] Canceled.');
-      setRunStatus(toolKey, previousStatus === 'running' ? 'idle' : previousStatus);
-      return RUN_FAILED;
+    if (outcome.kind === 'canceled') {
+      return canceled();
     }
-
-    if (isToolMissing(result)) {
-      const hint = options.installHint
-        ? ` ${options.installHint}`
+    if (outcome.kind === 'missing') {
+      const hint = plan.installHint
+        ? ` ${plan.installHint}`
         : ' Make sure the required tool is installed and available on your PATH.';
-      output.appendLine(`\n[Angular Code Quality] ${options.label} could not run.${hint}`);
+      output.appendLine(`\n[Angular Code Quality] ${label} could not run.${hint}`);
       setRunStatus(toolKey, 'failed');
       notifyToolMissing(toolKey, folder, quiet);
       return RUN_FAILED;
     }
 
-    const raw = result.stdout.trim() || result.stderr.trim();
-    options.onRaw?.(raw, result);
+    if (plan.detectTslint) {
+      warnIfTslint(outcome.raw);
+    }
 
-    const issues = options.parse(raw, result);
-
-    // A non-zero exit with nothing parseable almost always means the command
-    // itself errored (e.g. `ng lint` rejecting `--format json`, a bad config, or a
-    // crash) rather than a clean project. Never report that as "clean ✓", and
-    // keep the previous findings rather than wiping them.
-    if (issues.length === 0 && result.code !== 0 && result.code !== null) {
+    if (outcome.kind === 'failed') {
+      // Keep the previous findings rather than wiping them.
       const message =
-        `Angular Code Quality — ${options.label} exited with code ${result.code} but produced no recognizable results. ` +
+        `Angular Code Quality — ${label} exited with code ${outcome.code} but produced no recognizable results. ` +
         'It likely failed — see the output channel.';
       output.appendLine(`\n[Angular Code Quality] ${message}`);
       setRunStatus(toolKey, 'failed');
@@ -1018,362 +921,82 @@ async function runTool(options: RunOptions): Promise<number> {
       return RUN_FAILED;
     }
 
-    return await publishIssues(folder, toolKey, issues, {
-      label: options.label,
-      noun: options.noun,
-      quiet,
-      isCurrent: () => handle.isCurrent(),
-    });
+    const published = await publishIssues(folder, run.ticket, outcome.issues, { label, noun: plan.noun, quiet });
+    if (published === 'superseded') {
+      return superseded();
+    }
+    if (published === 'canceled') {
+      return run.handle.isCurrent() ? canceled() : superseded();
+    }
+    return published;
   } finally {
-    handle.end();
-    externalSub?.dispose();
-    cts.dispose();
+    run.dispose();
     updateSummaryStatusBar();
   }
 }
 
-async function runDepcheck(ctx: RunContext): Promise<number> {
-  const cwd = ctx.folder.uri.fsPath;
-  const pm = await resolvePackageManager(cwd);
-  const packageJsonPath = path.join(cwd, 'package.json');
-  const packageJsonContent = await readFileText(vscode.Uri.file(packageJsonPath));
-
-  // Build the "known-implicit, don't report as unused" list: curated Angular
-  // packages + builders discovered in angular.json + user-configured patterns.
-  const { depcheckIgnoreAngularImplicit, depcheckIgnores } = getConfig();
-  const workspace = await readAngularWorkspace(cwd);
-  const ignorePatterns = [
-    ...(depcheckIgnoreAngularImplicit ? ANGULAR_IMPLICIT_PATTERNS : []),
-    ...(workspace?.builders ?? []),
-    ...depcheckIgnores,
-  ];
-
-  return runTool({
-    ...ctx,
-    label: 'depcheck',
-    command: `${binRunner(pm)} depcheck --json`,
-    toolKey: 'depcheck',
-    noun: 'dependency issue',
-    packageManager: pm,
-    installHint: `Install it with: ${addDevCommand(pm, 'depcheck')}`,
-    parse: (raw) => parseDepcheckOutput(raw, cwd, packageJsonPath, packageJsonContent, ignorePatterns),
-  });
-}
-
-async function runTsPrune(ctx: RunContext): Promise<number> {
-  const cwd = ctx.folder.uri.fsPath;
-  const pm = await resolvePackageManager(cwd);
-  const project = await getActiveProject(cwd);
-
-  // Prefer an explicit user setting; otherwise use the active project's tsConfig
-  // from angular.json (crucial in monorepos where it isn't at the root).
-  let tsconfigPath = getConfig().tsconfigPath;
-  if (!isConfigExplicitlySet('tsPrune.tsconfigPath') && project?.tsConfig) {
-    tsconfigPath = project.tsConfig;
-  }
-
-  const tsconfigUri = vscode.Uri.file(path.join(cwd, tsconfigPath));
-  const exists = await pathExists(tsconfigUri);
-
-  if (!exists) {
-    const message =
-      `Angular Code Quality: "${tsconfigPath}" was not found in the workspace root. ` +
-      'Running ts-prune without a project file (results may be less precise). ' +
-      'You can set "angularCodeQuality.tsPrune.tsconfigPath" in Settings.';
-    getOutputChannel(getConfig().revealOutput).appendLine(`\n${message}`);
-    if (!ctx.quiet) {
-      vscode.window.showWarningMessage(message);
-    }
-  }
-
-  const command = exists
-    ? `${binRunner(pm)} ts-prune -p ${shellArg(tsconfigPath)}`
-    : `${binRunner(pm)} ts-prune`;
-
-  return runTool({
-    ...ctx,
-    label: 'ts-prune',
-    command,
-    toolKey: 'ts-prune',
-    noun: 'unused export',
-    packageManager: pm,
-    installHint: `Install it with: ${addDevCommand(pm, 'ts-prune')}`,
-    parse: (raw) => parseTsPruneOutput(raw, cwd),
-  });
-}
-
-async function runEslint(ctx: RunContext, fix = false): Promise<number> {
-  const cwd = ctx.folder.uri.fsPath;
-  const pm = await resolvePackageManager(cwd);
-  const { eslintUseJson, revealOutput } = getConfig();
-  const output = getOutputChannel(revealOutput);
-  const label = fix ? 'ESLint (--fix)' : 'ESLint';
-  const fixFlag = fix ? ' --fix' : '';
-  const json = eslintUseJson ? ' --format json' : '';
-
-  const tslintOnRaw = (raw: string): void => {
-    if (raw.includes('tslint') || raw.includes('Cannot find builder')) {
-      vscode.window
-        .showErrorMessage(
-          'Angular Code Quality: This project still uses TSLint (removed in Angular 12+). Migrate to ESLint?',
-          'Add ESLint to Angular project'
-        )
-        .then((choice) => {
-          if (choice) {
-            void addEslintToAngular();
-          }
-        });
-    }
-  };
-
-  const eslintRun = (command: string): Promise<number> =>
-    runTool({
-      ...ctx,
-      label,
-      command,
-      toolKey: 'eslint',
-      noun: 'lint issue',
-      packageManager: pm,
-      installHint: 'Ensure ESLint is installed (run "Add ESLint to Angular project").',
-      parse: (raw) => parseEslintOutput(raw, cwd),
-      onRaw: tslintOnRaw,
-    });
-
-  // In a multi-project workspace, lint the *selected* project via the Angular CLI
-  // so the picker actually scopes ESLint. The root "lint" script lints everything.
-  const workspace = await readAngularWorkspace(cwd);
-  const project = await getActiveProject(cwd);
-  if (workspace && workspace.projects.length > 1 && project?.hasLintTarget) {
-    output.appendLine(
-      `\n${fix ? 'Fixing' : 'Linting'} Angular project "${project.name}" (ng lint ${project.name}${fixFlag}).`
-    );
-    return eslintRun(`${binRunner(pm)} ng lint ${project.name}${fixFlag}${json}`);
-  }
-
-  const contents = await readFileText(vscode.Uri.file(path.join(cwd, 'package.json')));
-  if (!contents) {
-    const message =
-      'Angular Code Quality: package.json was not found in the workspace root. ESLint is typically run via an npm "lint" script.';
-    output.appendLine(`\n${message}`);
-    vscode.window.showErrorMessage(message);
-    return RUN_FAILED;
-  }
-
-  let pkg: { scripts?: Record<string, string> };
-  try {
-    pkg = JSON.parse(contents);
-  } catch {
-    const message = 'Angular Code Quality: Could not parse package.json. Check that it is valid JSON.';
-    output.appendLine(`\n${message}`);
-    vscode.window.showErrorMessage(message);
-    return RUN_FAILED;
-  }
-
-  if (pkg.scripts?.lint) {
-    const lintArgs = [fixFlag.trim(), json.trim()].filter(Boolean).join(' ');
-    return eslintRun(scriptCommand(pm, 'lint', lintArgs || undefined));
-  }
-
-  // No "lint" script (the default for `ng new` projects): use the Angular CLI's
-  // lint target directly when angular.json has one.
-  if (workspace?.projects.some((p) => p.hasLintTarget)) {
-    output.appendLine(`\nNo "lint" script in package.json — using ng lint${fixFlag}.`);
-    return eslintRun(`${binRunner(pm)} ng lint${fixFlag}${json}`);
-  }
-
-  const message =
-    'Angular Code Quality: ESLint isn\'t set up — there is no "lint" script in package.json and no lint target in angular.json.';
-  output.appendLine(`\n${message}`);
-  setRunStatus('eslint', 'failed');
-  if (!ctx.quiet || !notifiedFailure.has('eslint')) {
-    notifiedFailure.add('eslint');
-    // Not awaited: "Run all checks" must not stall until the toast is dismissed.
-    void vscode.window
-      .showWarningMessage(message, 'Add ESLint to Angular project')
+/** ESLint output mentioning TSLint: offer the migration. */
+function warnIfTslint(raw: string): void {
+  if (raw.includes('tslint') || raw.includes('Cannot find builder')) {
+    vscode.window
+      .showErrorMessage(
+        'Angular Code Quality: This project still uses TSLint (removed in Angular 12+). Migrate to ESLint?',
+        'Add ESLint to Angular project'
+      )
       .then((choice) => {
         if (choice) {
           void addEslintToAngular();
         }
       });
   }
-  return RUN_FAILED;
 }
 
-async function runStylelint(ctx: RunContext, fix = false): Promise<number> {
-  const cwd = ctx.folder.uri.fsPath;
-  const pm = await resolvePackageManager(cwd);
-  const project = await getActiveProject(cwd);
-  const { stylelintUseJson } = getConfig();
-  const label = fix ? 'stylelint (--fix)' : 'stylelint';
-
-  // Prefer an explicit user setting; otherwise scope globs to the active
-  // project's source root (e.g. apps/web/src) instead of always src/.
-  let stylelintGlobs = getConfig().stylelintGlobs;
-  if (!isConfigExplicitlySet('stylelint.globs') && project) {
-    stylelintGlobs = styleGlobsForProject(project);
-  }
-
-  const contents = await readFileText(vscode.Uri.file(path.join(cwd, 'package.json')));
-  let styleScript: string | undefined;
-  if (contents) {
-    try {
-      const pkg = JSON.parse(contents) as { scripts?: Record<string, string> };
-      if (pkg.scripts?.['lint:styles']) {
-        styleScript = 'lint:styles';
-      } else if (pkg.scripts?.stylelint) {
-        styleScript = 'stylelint';
-      }
-    } catch {
-      // Ignore parse errors; fall back to running stylelint directly.
-    }
-  }
-
-  let command: string;
-  if (styleScript) {
-    const styleArgs = [fix ? '--fix' : '', stylelintUseJson ? '--formatter json' : '']
-      .filter(Boolean)
-      .join(' ');
-    command = scriptCommand(pm, styleScript, styleArgs || undefined);
-    if (project && !isConfigExplicitlySet('stylelint.globs')) {
-      getOutputChannel(getConfig().revealOutput).appendLine(
-        `\n[Angular Code Quality] Using your "${styleScript}" script — its file patterns win over the ` +
-          `selected project (${project.name}). Remove that script to scope stylelint to the project.`
-      );
-    }
-  } else {
-    const globs = stylelintGlobs.map(shellArg).join(' ');
-    const fixArg = fix ? ' --fix' : '';
-    const jsonArg = stylelintUseJson ? ' --formatter json' : '';
-    command = `${binRunner(pm)} stylelint ${globs}${fixArg} --allow-empty-input${jsonArg}`;
-  }
-
-  return runTool({
-    ...ctx,
-    label,
-    command,
-    toolKey: 'stylelint',
-    noun: 'style issue',
-    packageManager: pm,
-    installHint: `Install it with: ${addDevCommand(pm, 'stylelint stylelint-config-standard-scss')}`,
-    parse: (raw) => parseStylelintOutput(raw, cwd),
-  });
-}
+/** Tools whose command depends on the selected Angular project. */
+const PROJECT_SCOPED: ReadonlySet<CliToolKey> = new Set(['ts-prune', 'eslint', 'stylelint', 'angular-template', 'madge']);
 
 /**
- * Run knip — the actively maintained successor to ts-prune/depcheck — over the
- * whole project. Reports unused files, exports, types, enum members, and
- * dependencies in one pass, into its own collection.
+ * Run one CLI tool: resolve settings, package manager and Angular project, ask
+ * the engine for the command, then run it. `fix` adds `--fix` (ESLint and
+ * stylelint).
  */
-async function runKnip(ctx: RunContext): Promise<number> {
+async function runCliTool(key: CliToolKey, ctx: RunContext, fix = false): Promise<number> {
   const cwd = ctx.folder.uri.fsPath;
   const pm = await resolvePackageManager(cwd);
+  const workspace = await readAngularWorkspace(cwd);
+  const project = PROJECT_SCOPED.has(key) ? await getActiveProject(cwd) : undefined;
+  const output = getOutputChannel(getConfig().revealOutput);
 
-  return runTool({
-    ...ctx,
-    label: 'knip',
-    command: `${binRunner(pm)} knip --reporter json --no-exit-code`,
-    toolKey: 'knip',
-    noun: 'issue',
-    packageManager: pm,
-    installHint: `Install it with: ${addDevCommand(pm, 'knip')}`,
-    parse: (raw) => parseKnipOutput(raw, cwd),
-  });
-}
-
-/**
- * Lint Angular HTML templates with ESLint (via `@angular-eslint/template`).
- * Reports into its own `angular-template` collection so template findings never
- * overwrite the `.ts` ESLint results. Uses the same JSON-preferred parsing as
- * "Run ESLint". Scopes globs to the active project's source root unless the user
- * set `angularCodeQuality.template.globs` explicitly.
- */
-async function runTemplateLint(ctx: RunContext): Promise<number> {
-  const cwd = ctx.folder.uri.fsPath;
-  const pm = await resolvePackageManager(cwd);
-  const project = await getActiveProject(cwd);
-  const { eslintUseJson } = getConfig();
-
-  let templateGlobs = getConfig().templateGlobs;
-  if (!isConfigExplicitlySet('template.globs') && project) {
-    templateGlobs = templateGlobsForProject(project);
-  }
-
-  const globs = templateGlobs.map(shellArg).join(' ');
-  const json = eslintUseJson ? ' --format json' : '';
-  // --no-error-on-unmatched-pattern: a project with no matching templates is a
-  // clean result, not a failure.
-  const command = `${binRunner(pm)} eslint ${globs} --no-error-on-unmatched-pattern${json}`;
-
-  return runTool({
-    ...ctx,
-    label: 'Angular templates',
-    command,
-    toolKey: 'angular-template',
-    noun: 'template issue',
-    packageManager: pm,
-    installHint: `Install it with: ${addDevCommand(pm, '@angular-eslint/eslint-plugin-template @angular-eslint/template-parser')}`,
-    parse: (raw) => parseEslintOutput(raw, cwd),
-  });
-}
-
-/**
- * Run madge to find circular dependencies in the project's TypeScript sources.
- * Each cycle is reported as one finding on its first file, describing the loop.
- */
-async function runMadge(ctx: RunContext): Promise<number> {
-  const cwd = ctx.folder.uri.fsPath;
-  const pm = await resolvePackageManager(cwd);
-  const project = await getActiveProject(cwd);
-  const sourceDir = project ? sourceDirForProject(project) : 'src';
-
-  return runTool({
-    ...ctx,
-    label: 'madge (circular deps)',
-    command: `${binRunner(pm)} madge --circular --extensions ts --json ${shellArg(sourceDir)}`,
-    toolKey: 'madge',
-    noun: 'circular dependency',
-    packageManager: pm,
-    installHint: `Install it with: ${addDevCommand(pm, 'madge')}`,
-    parse: (raw) => parseMadgeOutput(raw, cwd),
-  });
-}
-
-const SOURCE_EXCLUDE = '**/{node_modules,dist,out,coverage,tmp,.angular,.nx,.git}/**';
-const MAX_SOURCE_FILES = 20000;
-
-/** Read every .ts / .html file in the folder (outside build output and node_modules). */
-async function collectSourceFiles(
-  folder: vscode.WorkspaceFolder,
-  token: vscode.CancellationToken
-): Promise<SourceFile[] | undefined> {
-  const uris = await vscode.workspace.findFiles(
-    new vscode.RelativePattern(folder, '**/*.{ts,html}'),
-    SOURCE_EXCLUDE,
-    MAX_SOURCE_FILES,
-    token
-  );
-  const files: SourceFile[] = [];
-  const BATCH = 64;
-  for (let i = 0; i < uris.length; i += BATCH) {
-    if (token.isCancellationRequested) {
-      return undefined;
+  const planned = await buildToolPlan(key, { cwd, pm, workspace, project, settings: planSettings(), fix });
+  if (!planned.ok) {
+    output.appendLine(`\n${planned.message}`);
+    if (planned.problem !== 'eslint-not-set-up') {
+      vscode.window.showErrorMessage(planned.message);
+      return RUN_FAILED;
     }
-    const batch = await Promise.all(
-      uris.slice(i, i + BATCH).map(async (uri) => {
-        try {
-          return { path: uri.fsPath, content: await fs.promises.readFile(uri.fsPath, 'utf8') };
-        } catch {
-          return undefined;
+    setRunStatus('eslint', 'failed');
+    if (!ctx.quiet || !notifiedFailure.has('eslint')) {
+      notifiedFailure.add('eslint');
+      // Not awaited: "Run all checks" must not stall until the toast is dismissed.
+      void vscode.window.showWarningMessage(planned.message, 'Add ESLint to Angular project').then((choice) => {
+        if (choice) {
+          void addEslintToAngular();
         }
-      })
-    );
-    for (const f of batch) {
-      if (f) {
-        files.push(f);
-      }
+      });
+    }
+    return RUN_FAILED;
+  }
+
+  const { plan } = planned;
+  for (const note of plan.notes) {
+    output.appendLine(`\n${note}`);
+  }
+  for (const warning of plan.warnings) {
+    output.appendLine(`\n${warning}`);
+    if (!ctx.quiet) {
+      vscode.window.showWarningMessage(warning);
     }
   }
-  return files;
+  return runTool(ctx, plan);
 }
 
 /**
@@ -1398,50 +1021,42 @@ async function runAngularChecks(ctx: RunContext): Promise<number> {
   }
 
   const previousStatus = runStatus.get('angular') ?? 'idle';
-  const cts = new vscode.CancellationTokenSource();
-  const externalSub = ctx.token?.onCancellationRequested(() => cts.cancel());
-  if (ctx.token?.isCancellationRequested) {
-    cts.cancel();
-  }
-  const handle = runRegistry.begin(`${cwd}|angular`, () => cts.cancel());
+  const run = beginRun(cwd, 'angular', ctx.token);
   setRunStatus('angular', 'running');
-
-  const analyze = async (): Promise<ParsedIssue[] | undefined> => {
-    const files = await collectSourceFiles(folder, cts.token);
-    if (!files || cts.token.isCancellationRequested) {
-      return undefined;
-    }
-    output.appendLine(`\n> ${label} (built in): scanning ${files.length} .ts/.html files in ${cwd}`);
-    if (files.length >= MAX_SOURCE_FILES) {
-      output.appendLine(`  Stopped at ${MAX_SOURCE_FILES} files; results may be incomplete.`);
-    }
-    return analyzeAngular(files, { suggestOnPush: getConfig().suggestOnPush });
+  const canceled = (): number => {
+    output.appendLine('\n[Angular Code Quality] Canceled.');
+    setRunStatus('angular', previousStatus === 'running' ? 'idle' : previousStatus);
+    return RUN_FAILED;
   };
 
   try {
-    const issues = quiet
-      ? await analyze()
-      : await vscode.window.withProgress(
-          { location: vscode.ProgressLocation.Notification, title: `Angular Code Quality: ${label}…`, cancellable: true },
-          (_progress, token) => {
-            const sub = token.onCancellationRequested(() => cts.cancel());
-            return analyze().finally(() => sub.dispose());
+    const abort = abortSignalFor(run.cts.token);
+    const scan = await withRunProgress(label, quiet, run.cts, () =>
+      scanAngular(cwd, {
+        suggestOnPush: getConfig().suggestOnPush,
+        signal: abort.signal,
+        onFiles: (count, truncated) => {
+          output.appendLine(`\n> ${label} (built in): scanning ${count} .ts/.html files in ${cwd}`);
+          if (truncated) {
+            output.appendLine(`  Stopped at ${MAX_SOURCE_FILES} files; results may be incomplete.`);
           }
-        );
-    if (!handle.isCurrent()) {
+        },
+      }).finally(() => abort.dispose())
+    );
+    if (!run.handle.isCurrent() || store.status(run.ticket) === 'superseded') {
       return RUN_SUPERSEDED;
     }
-    if (!issues) {
-      output.appendLine('\n[Angular Code Quality] Canceled.');
-      setRunStatus('angular', previousStatus === 'running' ? 'idle' : previousStatus);
-      return RUN_FAILED;
+    if (!scan) {
+      return canceled();
     }
-    return await publishIssues(folder, 'angular', issues, {
-      label,
-      noun: 'finding',
-      quiet,
-      isCurrent: () => handle.isCurrent(),
-    });
+    const published = await publishIssues(folder, run.ticket, scan.issues, { label, noun: 'finding', quiet });
+    if (published === 'superseded') {
+      return RUN_SUPERSEDED;
+    }
+    if (published === 'canceled') {
+      return run.handle.isCurrent() ? canceled() : RUN_SUPERSEDED;
+    }
+    return published;
   } catch (err) {
     const message = `Angular Code Quality — ${label} failed: ${err instanceof Error ? err.message : String(err)}`;
     output.appendLine(`\n${message}`);
@@ -1449,23 +1064,21 @@ async function runAngularChecks(ctx: RunContext): Promise<number> {
     notifyToolFailed('angular', message, quiet);
     return RUN_FAILED;
   } finally {
-    handle.end();
-    externalSub?.dispose();
-    cts.dispose();
+    run.dispose();
     updateSummaryStatusBar();
   }
 }
 
-/** The runner for each tool. Adding a tool = an entry in tools.ts + a runner here. */
+/** The runner for each tool. Adding a tool = an entry in tools.ts + a plan in engine/plans.ts. */
 const TOOL_RUNNERS: Record<ToolKey, (ctx: RunContext) => Promise<number>> = {
-  eslint: (ctx) => runEslint(ctx),
-  stylelint: (ctx) => runStylelint(ctx),
-  knip: runKnip,
+  eslint: (ctx) => runCliTool('eslint', ctx),
+  stylelint: (ctx) => runCliTool('stylelint', ctx),
+  knip: (ctx) => runCliTool('knip', ctx),
   angular: runAngularChecks,
-  'angular-template': runTemplateLint,
-  madge: runMadge,
-  'ts-prune': runTsPrune,
-  depcheck: runDepcheck,
+  'angular-template': (ctx) => runCliTool('angular-template', ctx),
+  madge: (ctx) => runCliTool('madge', ctx),
+  'ts-prune': (ctx) => runCliTool('ts-prune', ctx),
+  depcheck: (ctx) => runCliTool('depcheck', ctx),
 };
 
 /** Command entry point: run one tool in the resolved folder (with its own progress + toast). */
@@ -1491,11 +1104,7 @@ async function fixTool(key: ToolKey): Promise<void> {
     return;
   }
   await vscode.workspace.saveAll(false);
-  if (key === 'eslint') {
-    await runEslint({ folder }, true);
-  } else {
-    await runStylelint({ folder }, true);
-  }
+  await runCliTool(key, { folder }, true);
 }
 
 async function addEslintToAngular(): Promise<void> {
@@ -1875,30 +1484,22 @@ function severityToText(severity: vscode.DiagnosticSeverity): IssueSeverity {
   }
 }
 
-/** Flatten this folder's current diagnostics into serializable report findings (paths folder-relative). */
+/** Flatten this folder's current findings into serializable report findings (paths folder-relative). */
 function gatherReportFindings(cwd: string): ReportFinding[] {
   const findings: ReportFinding[] = [];
   for (const key of TOOL_KEYS) {
-    const collection = collections.get(key);
-    if (!collection) {
-      continue;
+    for (const issue of store.get(cwd, key)) {
+      const shape = buildDiagnosticShape(issue, key);
+      const rel = path.relative(cwd, shape.file) || shape.file;
+      findings.push({
+        tool: DIAGNOSTIC_SOURCES[key],
+        file: rel.split(path.sep).join('/'),
+        line: shape.startLine + 1,
+        column: shape.startColumn + 1,
+        severity: severityToText(shape.severityRank as vscode.DiagnosticSeverity),
+        message: shape.message,
+      });
     }
-    collection.forEach((uri, diagnostics) => {
-      if (!isInsideFolder(cwd, uri.fsPath)) {
-        return;
-      }
-      const rel = path.relative(cwd, uri.fsPath) || uri.fsPath;
-      for (const d of diagnostics) {
-        findings.push({
-          tool: DIAGNOSTIC_SOURCES[key],
-          file: rel.split(path.sep).join('/'),
-          line: d.range.start.line + 1,
-          column: d.range.start.character + 1,
-          severity: severityToText(d.severity),
-          message: d.message,
-        });
-      }
-    });
   }
   return findings;
 }
@@ -1970,9 +1571,7 @@ async function exportReport(): Promise<void> {
  * TypeScript, the Angular Language Service, the ESLint extension, or anything else.
  */
 function clearAllDiagnostics(): void {
-  for (const collection of collections.values()) {
-    collection.clear();
-  }
+  store.clearAll();
   runStatus.clear();
   baselineHidden.clear();
   updateSummaryStatusBar();
@@ -1986,14 +1585,9 @@ function clearAllDiagnostics(): void {
 function gatherBaselineFindings(cwd: string): BaselineKey[] {
   const findings: BaselineKey[] = [];
   for (const key of TOOL_KEYS) {
-    collections.get(key)?.forEach((uri, diagnostics) => {
-      if (!isInsideFolder(cwd, uri.fsPath)) {
-        return;
-      }
-      for (const d of diagnostics) {
-        findings.push({ tool: key, file: relPosix(cwd, uri.fsPath), message: d.message });
-      }
-    });
+    for (const issue of store.get(cwd, key)) {
+      findings.push({ tool: key, file: relPosix(cwd, issue.file), message: issue.message });
+    }
   }
   return findings;
 }
@@ -2355,15 +1949,14 @@ async function removeUnusedDependency(uri: vscode.Uri, depName: string): Promise
   dropDependencyFinding(uri, depName);
 }
 
+function isSameFile(file: string, uri: vscode.Uri): boolean {
+  return pathKey(file, CASE_INSENSITIVE_PATHS) === pathKey(uri.fsPath, CASE_INSENSITIVE_PATHS);
+}
+
 /** Drop the depcheck/knip "unused dependency" finding so it clears without waiting for the next run. */
 function dropDependencyFinding(uri: vscode.Uri, depName: string): void {
   const expected = `${UNUSED_DEPENDENCY_PREFIX}${depName}`;
-  for (const key of ['depcheck', 'knip'] as const) {
-    const collection = collections.get(key);
-    if (collection) {
-      collection.set(uri, (collection.get(uri) ?? []).filter((d) => d.message !== expected));
-    }
-  }
+  store.removeWhere(['depcheck', 'knip'], (i) => i.message === expected && isSameFile(i.file, uri));
   updateSummaryStatusBar();
 }
 
@@ -2378,12 +1971,9 @@ async function ignoreDependency(uri: vscode.Uri, depName: string): Promise<void>
     addIgnorePattern(current, depName),
     vscode.ConfigurationTarget.Workspace
   );
-  const collection = collections.get('depcheck');
-  if (collection) {
-    const expected = `${UNUSED_DEPENDENCY_PREFIX}${depName}`;
-    collection.set(uri, (collection.get(uri) ?? []).filter((d) => d.message !== expected));
-    updateSummaryStatusBar();
-  }
+  const expected = `${UNUSED_DEPENDENCY_PREFIX}${depName}`;
+  store.removeWhere(['depcheck'], (i) => i.message === expected && isSameFile(i.file, uri));
+  updateSummaryStatusBar();
   vscode.window.setStatusBarMessage(`Angular Code Quality: depcheck will ignore "${depName}".`, 4000);
 }
 
@@ -2433,15 +2023,13 @@ async function deleteUnusedFile(uri: vscode.Uri): Promise<void> {
     );
     return;
   }
-  for (const collection of collections.values()) {
-    collection.delete(uri);
-  }
+  store.removeFile(uri.fsPath, TOOL_KEYS);
   updateSummaryStatusBar();
 }
 
 const FIX_FILE_COMMAND = 'angularCodeQualityToolkit.fixFile';
 /** Tools whose findings can be auto-fixed one file at a time. */
-const FILE_FIXABLE: readonly ToolKey[] = ['eslint', 'angular-template', 'stylelint'];
+const FILE_FIXABLE: readonly FileFixToolKey[] = ['eslint', 'angular-template', 'stylelint'];
 
 /** Offers "Fix all auto-fixable … problems in this file" on ESLint / stylelint findings. */
 class FixFileCodeActionProvider implements vscode.CodeActionProvider {
@@ -2478,7 +2066,7 @@ class FixFileCodeActionProvider implements vscode.CodeActionProvider {
  */
 async function fixFile(uri: vscode.Uri, key: ToolKey): Promise<void> {
   const folder = vscode.workspace.getWorkspaceFolder(uri);
-  if (!folder || !FILE_FIXABLE.includes(key)) {
+  if (!folder || !(FILE_FIXABLE as readonly ToolKey[]).includes(key)) {
     return;
   }
   const document = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uri.toString());
@@ -2493,40 +2081,32 @@ async function fixFile(uri: vscode.Uri, key: ToolKey): Promise<void> {
     return;
   }
   const pm = await resolvePackageManager(cwd);
-  const rel = shellArg(path.relative(cwd, uri.fsPath));
-  const command = isStyle
-    ? `${binRunner(pm)} stylelint ${rel} --fix --formatter json`
-    : `${binRunner(pm)} eslint ${rel} --fix --format json`;
+  const fixPlan = fileFixPlan(key as FileFixToolKey, cwd, pm, path.relative(cwd, uri.fsPath));
   const output = getOutputChannel(getConfig().revealOutput);
-  output.appendLine(`\n> ${command}`);
+  output.appendLine(`
+> ${fixPlan.command}`);
 
-  const cts = new vscode.CancellationTokenSource();
+  // Results only land if no full scan of this tool started meanwhile (that one is fresher).
+  const ticket = store.peekScan(cwd, key);
   const name = path.basename(uri.fsPath);
   const result = await vscode.window.withProgress(
     { location: vscode.ProgressLocation.Window, title: `Angular Code Quality: fixing ${name}…` },
-    () => spawnCommand(command, cwd, output, cts.token)
+    () => spawnCommand(fixPlan.command, cwd, { onOutput: (chunk) => output.append(chunk) })
   );
-  cts.dispose();
 
   if (isToolMissing(result)) {
     notifyToolMissing(toolForInstall, folder, false);
     return;
   }
   const raw = result.stdout.trim() || result.stderr.trim();
-  const target = pathKey(uri.fsPath, CASE_INSENSITIVE_PATHS);
-  const issues = (isStyle ? parseStylelintOutput : parseEslintOutput)(raw, cwd).filter(
-    (i) => pathKey(i.file, CASE_INSENSITIVE_PATHS) === target
-  );
+  const issues = fixPlan.parse(raw).filter((i) => isSameFile(i.file, uri));
   if (issues.length === 0 && result.code !== 0 && result.code !== null) {
     notifyToolFailed(key, `Angular Code Quality — couldn't fix ${name} (exit code ${result.code}). See the output channel.`, false);
     return;
   }
 
   const filtered = await filterIssues(folder, key, issues);
-  collections.get(key)?.set(
-    uri,
-    filtered.kept.map((i) => toDiagnostic(i, key).diagnostic)
-  );
+  store.commitFile(ticket, uri.fsPath, filtered.kept);
   updateSummaryStatusBar();
   vscode.window.setStatusBarMessage(
     `Angular Code Quality: fixed ${name} — ${pluralizeProblems(filtered.kept.length)} left.`,
@@ -2618,17 +2198,11 @@ async function removeUnusedExport(uri: vscode.Uri, lineNo: number): Promise<void
     return;
   }
 
-  for (const key of ['ts-prune', 'knip'] as const) {
-    const collection = collections.get(key);
-    if (collection) {
-      collection.set(
-        uri,
-        (collection.get(uri) ?? []).filter(
-          (d) => d.range.start.line !== lineNo || (key === 'knip' && d.message === UNUSED_FILE_MESSAGE)
-        )
-      );
-    }
-  }
+  store.removeWhere(['ts-prune'], (i) => isSameFile(i.file, uri) && Math.max(0, i.line) === lineNo);
+  store.removeWhere(
+    ['knip'],
+    (i) => isSameFile(i.file, uri) && Math.max(0, i.line) === lineNo && i.message !== UNUSED_FILE_MESSAGE
+  );
   updateSummaryStatusBar();
 }
 
@@ -2649,6 +2223,16 @@ export function activate(context: vscode.ExtensionContext): void {
     collections.set(key, collection);
     context.subscriptions.push(collection);
   }
+  // Every change to the findings (a run, a quick fix, a clear) flows to the
+  // Problems panel, the status bar, the sidebar and an open health report.
+  context.subscriptions.push(
+    store.onDidChange((change) => {
+      for (const tool of change.tools) {
+        syncCollection(tool);
+      }
+      updateSummaryStatusBar();
+    })
+  );
 
   projectStatusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 90);
   projectStatusBar.command = 'angularCodeQualityToolkit.selectProject';
@@ -2834,6 +2418,7 @@ export function deactivate(): void {
     collection.dispose();
   }
   collections.clear();
+  store.clearAll();
   activeProjectByFolder.clear();
   runStatus.clear();
   installStates.clear();

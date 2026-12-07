@@ -2,9 +2,13 @@
   "name": "angular-code-quality-toolkit",
   "displayName": "Angular Code Quality Toolkit",
   "description": "Run ESLint, stylelint, knip and more on your Angular project from one sidebar: every finding lands in the Problems panel, with one-click install, auto-fix and quick fixes.",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "publisher": "arul1998",
   "icon": "assets/icon.png",
+  "galleryBanner": {
+    "color": "#0B0B0C",
+    "theme": "dark"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/Arul1998/angular-code-quality-toolkit"

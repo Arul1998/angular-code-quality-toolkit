@@ -4,6 +4,20 @@ All notable changes to the Angular Code Quality Toolkit extension are documented
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-07
+
+### Changed
+
+- **New icon.** The Activity Bar icon is now a shield with the A from the Lura 1 mark, readable at 16 px in light, dark and high-contrast themes. The Marketplace / Open VSX icon shows the full Lura 1 mark in the shield, and the Marketplace page uses a dark banner.
+
+### Fixed
+
+- **Stale results can no longer win.** All findings now live in one shared store that every view reads (Problems panel, status bar, sidebar, health report, exports). A run that was canceled, or replaced by a newer run, never overwrites newer results. This also covers runs that finish after **Clear results** or after **Run all checks** has started over, and per-file fixes that finish after a full scan has started.
+
+### Internal
+
+- The tool runners moved out of `extension.ts` into a VS Code-independent engine (`src/engine/`): planning each tool's command, running it, and the built-in Angular scan. Output, progress, notifications and cancellation stay in the extension. Checks and fixes behave as before. Minimum VS Code version is still 1.84.
+
 ## [0.9.0] - 2026-10-01
 
 ### Added
