@@ -59,6 +59,28 @@ test('changed files: a base ref adds commits on the branch; a bad one is flagged
   assert.deepEqual(names(bad.changes.files, dir), ['untracked.ts'], 'the other changes still count');
 });
 
+test('changed files keep the caller\'s spelling of the folder (links, short names, subfolders)', async () => {
+  const dir = repo();
+  fs.mkdirSync(path.join(dir, 'src'));
+  fs.writeFileSync(path.join(dir, 'src', 'new.ts'), 'x');
+  fs.writeFileSync(path.join(dir, 'unstaged.ts'), 'export const a = 3;\n');
+  // Another spelling of the same folder, as a Windows 8.3 short name or a symlinked
+  // workspace gives; git reports its own spelling of the top level.
+  const link = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'acq-link-')), 'repo');
+  fs.symlinkSync(dir, link, process.platform === 'win32' ? 'junction' : 'dir');
+
+  const fromLink = await lookupChangedFiles(link, '');
+  assert.ok(fromLink.ok);
+  assert.equal(fromLink.changes.root, link);
+  assert.deepEqual(names(fromLink.changes.files, link), ['src/new.ts', 'unstaged.ts']);
+  assert.ok(fromLink.changes.files.every((f) => f.startsWith(link + path.sep)));
+
+  const fromSub = await lookupChangedFiles(path.join(link, 'src'), '');
+  assert.ok(fromSub.ok);
+  assert.equal(fromSub.changes.root, link);
+  assert.deepEqual(names(fromSub.changes.files, link), ['src/new.ts', 'unstaged.ts']);
+});
+
 test('changed files: a folder outside git, and git not installed, are told apart', async () => {
   const plain = fs.mkdtempSync(path.join(os.tmpdir(), 'acq-nogit-'));
   const notRepo = await lookupChangedFiles(plain, '');

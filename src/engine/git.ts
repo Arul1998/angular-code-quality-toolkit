@@ -1,4 +1,5 @@
 import { execFile } from 'child_process';
+import * as path from 'path';
 import { changedFilesGitCommands, parseGitPaths } from '../changedFiles';
 
 /**
@@ -54,14 +55,19 @@ export async function lookupChangedFiles(
   baseRef: string,
   git: GitRunner = runGit
 ): Promise<ChangedFilesLookup> {
-  const top = await git(['rev-parse', '--show-toplevel'], cwd);
+  // --show-cdup ("../../", or "" at the root) rather than --show-toplevel: git
+  // spells the top level its own way (long name for a Windows 8.3 short path,
+  // symlinks and subst drives resolved), and the changed files must use the
+  // same spelling as `cwd`, or they won't match the findings' paths.
+  const top = await git(['rev-parse', '--show-toplevel', '--show-cdup'], cwd);
   if (top.missing) {
     return { ok: false, reason: 'git-missing', message: 'Git is not installed or not on the PATH.' };
   }
-  const root = top.stdout?.trim();
-  if (!root) {
+  const [toplevel, cdup = ''] = (top.stdout ?? '').split(/\r?\n/);
+  if (!toplevel?.trim()) {
     return { ok: false, reason: 'not-a-repo', message: `${cwd} is not inside a git repository.` };
   }
+  const root = path.resolve(cwd, cdup.trim() || '.');
   const base = baseRef.trim();
   const commands = changedFilesGitCommands(base);
   const outputs = await Promise.all(commands.map((args) => git(args, cwd)));
