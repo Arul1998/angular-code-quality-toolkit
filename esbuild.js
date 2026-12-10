@@ -26,28 +26,46 @@ const esbuildProblemMatcherPlugin = {
   },
 };
 
+const { version } = require('./package.json');
+
+/** Shared options for both bundles. */
+const common = {
+  bundle: true,
+  format: 'cjs',
+  minify: production,
+  sourcemap: !production,
+  sourcesContent: false,
+  platform: 'node',
+  target: 'node18',
+  // jsonc-parser's default (UMD) build hides its requires from the bundler; use its ES build.
+  mainFields: ['module', 'main'],
+  logLevel: 'silent',
+  plugins: [esbuildProblemMatcherPlugin],
+};
+
 async function main() {
-  const ctx = await esbuild.context({
-    entryPoints: ['src/extension.ts'],
-    bundle: true,
-    format: 'cjs',
-    minify: production,
-    sourcemap: !production,
-    sourcesContent: false,
-    platform: 'node',
-    target: 'node18',
-    outfile: 'dist/extension.js',
-    // The 'vscode' module is provided by the VS Code runtime, never bundled.
-    external: ['vscode'],
-    logLevel: 'silent',
-    plugins: [esbuildProblemMatcherPlugin],
-  });
+  const contexts = await Promise.all([
+    esbuild.context({
+      ...common,
+      entryPoints: ['src/extension.ts'],
+      outfile: 'dist/extension.js',
+      // The 'vscode' module is provided by the VS Code runtime, never bundled.
+      external: ['vscode'],
+    }),
+    // The MCP server: a standalone Node script (no vscode), started by AI tools.
+    esbuild.context({
+      ...common,
+      entryPoints: ['src/mcp/main.ts'],
+      outfile: 'dist/mcp.js',
+      define: { ACQ_VERSION: JSON.stringify(version) },
+    }),
+  ]);
 
   if (watch) {
-    await ctx.watch();
+    await Promise.all(contexts.map((ctx) => ctx.watch()));
   } else {
-    await ctx.rebuild();
-    await ctx.dispose();
+    await Promise.all(contexts.map((ctx) => ctx.rebuild()));
+    await Promise.all(contexts.map((ctx) => ctx.dispose()));
   }
 }
 

@@ -19,7 +19,7 @@ npm install
 
 ### Build
 
-The extension is bundled with [esbuild](https://esbuild.github.io/) into `dist/extension.js`.
+The extension is bundled with [esbuild](https://esbuild.github.io/) into `dist/extension.js`, and the MCP server (`src/mcp/`) into `dist/mcp.js`, a standalone Node script with no `vscode` import.
 
 ```bash
 npm run compile      # type-check (tsc --noEmit) + bundle once

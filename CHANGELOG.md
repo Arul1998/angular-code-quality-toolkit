@@ -4,6 +4,22 @@ All notable changes to the Angular Code Quality Toolkit extension are documented
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-10
+
+### Added
+
+- **MCP server for AI tools.** The extension now includes a Model Context Protocol server, so GitHub Copilot (agent mode), Cursor and Claude Code can run the checks themselves. It has three read-only tools: `check_changes` (problems in the files changed in git), `run_checks` (the whole project) and `list_tools` (what's installed and what would run). Findings come back grouped by file with 1-based lines and columns. They follow the same rules as the sidebar: the same check selection, the baseline file, the changed-files rules (staged, unstaged, untracked, plus `changedFilesBase`) and the project's `.vscode/settings.json`. Every result has a `status` that tells a clean result apart from no changes, a folder outside git, git not installed, a bad base ref, failed checks or no installed tools. The tools never fix, install or edit anything, and skip any tool they can't find in `node_modules`.
+- **Connect AI tools (MCP)…** command. Pick VS Code + Copilot, Cursor or Claude Code. In VS Code 1.101+ the server is registered automatically, with no file written. For Cursor (and VS Code 1.99–1.100) you see a preview of the config change before it's saved. Other servers, comments and formatting are kept, and the entry uses `${userHome}` / `${workspaceFolder}` instead of paths from your computer. For Claude Code you get the `claude mcp add --scope local …` command to copy or paste into a terminal.
+- The server runs from a stable copy in `~/.angular-code-quality/mcp` that the extension refreshes when a newer version activates (it never downgrades a newer copy from another editor), so extension updates don't break the connection.
+
+### Fixed
+
+- The Findings list no longer says "No problems in the files you changed" before the checks have finished, which looked like a clean result. While checks run it now says **Checking…**, and before anything has run it says your changed files haven't been checked yet.
+
+### Internal
+
+- The git changed-files lookup, baseline loading and result filtering moved into the shared engine (`src/engine/git.ts`, `filters.ts`), used by both the sidebar and the MCP server. New headless runner (`src/engine/checks.ts`) and workspace settings reader (`src/engine/settings.ts`). The build now also produces `dist/mcp.js`. New dependency: `jsonc-parser` (bundled). Minimum VS Code version is still 1.84.
+
 ## [0.11.0] - 2026-12-07
 
 ### Added

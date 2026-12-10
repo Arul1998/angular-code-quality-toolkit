@@ -1,5 +1,4 @@
 import * as vscode from 'vscode';
-import { execFile } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import {
@@ -23,8 +22,11 @@ import {
   removeExportKeywordFromLine,
 } from './codeActions';
 import { ReportFinding, buildReport } from './report';
-import { BASELINE_FILE, Baseline, BaselineKey, applyBaseline, buildBaseline, parseBaseline } from './baseline';
-import { changedFilesGitCommands, filterToChangedFiles, parseGitPaths, pathKey } from './changedFiles';
+import { BASELINE_FILE, Baseline, BaselineKey, buildBaseline } from './baseline';
+import { pathKey } from './changedFiles';
+import { lookupChangedFiles } from './engine/git';
+import { PROJECT_SCOPED } from './engine/checks';
+import { FilteredIssues, filterIssues as filterIssuesWith, loadBaselineFile, relPosix } from './engine/filters';
 import {
   HealthReportData,
   HealthSnapshot,
@@ -63,6 +65,7 @@ import {
 } from './sidebar';
 import { FindingsScope, Finding, describeGroups, groupFindingsByFile, countFindings } from './findingsGroups';
 import { FindingsTreeProvider, FolderFindings, openFinding } from './findingsView';
+import { AiConnect } from './aiConnect';
 
 const DIAGNOSTIC_SOURCE = 'Angular Code Quality';
 
@@ -498,6 +501,35 @@ function toolViewState(key: ToolKey): ToolViewState {
 function setRunStatus(key: ToolKey, status: ToolRunStatus): void {
   runStatus.set(key, status);
   toolsTree?.refresh();
+  updateCheckingContext();
+}
+
+/**
+ * Context keys for the empty Findings view: `checking` while any check runs, and
+ * `hasRun` once any check has finished. Without them the view would say "No
+ * problems" while checks are still running or before anything has run, which
+ * reads as a clean result.
+ */
+const CHECKING_KEY = 'angularCodeQuality.checking';
+const HAS_RUN_KEY = 'angularCodeQuality.hasRun';
+let checkingContext: boolean | undefined;
+let hasRunContext: boolean | undefined;
+
+function updateCheckingContext(): void {
+  let checking = false;
+  let hasRun = false;
+  for (const status of runStatus.values()) {
+    checking ||= status === 'running';
+    hasRun ||= status === 'done' || status === 'failed';
+  }
+  if (checking !== checkingContext) {
+    checkingContext = checking;
+    void vscode.commands.executeCommand('setContext', CHECKING_KEY, checking);
+  }
+  if (hasRun !== hasRunContext) {
+    hasRunContext = hasRun;
+    void vscode.commands.executeCommand('setContext', HAS_RUN_KEY, hasRun);
+  }
 }
 
 /**
@@ -617,11 +649,6 @@ function notifyToolFailed(key: ToolKey, message: string, quiet: boolean): void {
 
 // --- Result filtering: baseline + changed files only ------------------------
 
-/** Folder-relative, `/`-separated path (the form stored in the baseline). */
-function relPosix(cwd: string, file: string): string {
-  return path.relative(cwd, file).split(path.sep).join('/');
-}
-
 function logOnce(key: string, message: string): void {
   if (!loggedOnce.has(key)) {
     loggedOnce.add(key);
@@ -634,24 +661,11 @@ function baselineUri(cwd: string): vscode.Uri {
 }
 
 async function loadBaseline(cwd: string): Promise<Baseline | undefined> {
-  const text = await readFileText(baselineUri(cwd));
-  if (text === undefined) {
-    return undefined;
-  }
-  const baseline = parseBaseline(text);
-  if (!baseline) {
+  const loaded = await loadBaselineFile(cwd);
+  if (loaded.kind === 'invalid') {
     logOnce(`bad-baseline|${cwd}`, `${BASELINE_FILE} isn't a valid baseline file — ignoring it.`);
-    return undefined;
   }
-  return baseline;
-}
-
-function execGit(args: string[], cwd: string): Promise<string | undefined> {
-  return new Promise((resolve) => {
-    execFile('git', args, { cwd, maxBuffer: 32 * 1024 * 1024, windowsHide: true }, (err, stdout) =>
-      resolve(err ? undefined : stdout)
-    );
-  });
+  return loaded.kind === 'ok' ? loaded.baseline : undefined;
 }
 
 /** Short-lived cache so "Run all checks" asks git once, not once per tool. */
@@ -660,7 +674,8 @@ const changedFilesCache = new Map<string, { at: number; files: Promise<Set<strin
 /**
  * Files changed in git (edited, staged, untracked, plus commits since
  * `changedFilesBase` when set), as `pathKey`s. Undefined when the folder isn't a
- * git repository, in which case nothing is filtered.
+ * git repository (or git is missing), in which case nothing is filtered. The
+ * lookup itself is shared with the MCP server (engine/git.ts).
  */
 function getChangedFiles(cwd: string): Promise<Set<string> | undefined> {
   const cached = changedFilesCache.get(cwd);
@@ -668,33 +683,19 @@ function getChangedFiles(cwd: string): Promise<Set<string> | undefined> {
     return cached.files;
   }
   const files = (async () => {
-    const root = (await execGit(['rev-parse', '--show-toplevel'], cwd))?.trim();
-    if (!root) {
-      logOnce(`no-git|${cwd}`, `${cwd} isn't a git repository, so changed-file filtering is off there (showing all files).`);
+    const base = getConfig().changedFilesBase;
+    const lookup = await lookupChangedFiles(cwd, base);
+    if (!lookup.ok) {
+      logOnce(`no-git|${cwd}`, `${lookup.message} Changed-file filtering is off there (showing all files).`);
       return undefined;
     }
-    const base = getConfig().changedFilesBase;
-    const commands = changedFilesGitCommands(base);
-    const outputs = await Promise.all(commands.map((args) => execGit(args, cwd)));
-    if (base.trim() && outputs[2] === undefined) {
+    if (lookup.changes.badBase) {
       logOnce(`bad-base|${cwd}|${base}`, `Couldn't diff against "${base}" (angularCodeQuality.changedFilesBase) — is it a valid git ref?`);
     }
-    const set = new Set<string>();
-    for (const out of outputs) {
-      for (const file of parseGitPaths(out ?? '', root)) {
-        set.add(pathKey(file, CASE_INSENSITIVE_PATHS));
-      }
-    }
-    return set;
+    return new Set(lookup.changes.files.map((file) => pathKey(file, CASE_INSENSITIVE_PATHS)));
   })();
   changedFilesCache.set(cwd, { at: Date.now(), files });
   return files;
-}
-
-interface FilteredIssues {
-  kept: ParsedIssue[];
-  baselineHidden: number;
-  outsideChanged: number;
 }
 
 /** Apply the baseline, then the "only changed files" scope, to a tool's findings. */
@@ -704,26 +705,12 @@ async function filterIssues(
   issues: ParsedIssue[]
 ): Promise<FilteredIssues> {
   const cwd = folder.uri.fsPath;
-  const result: FilteredIssues = { kept: issues, baselineHidden: 0, outsideChanged: 0 };
   if (unfilteredFolders.has(cwd)) {
-    return result;
+    return { kept: issues, baselineHidden: 0, outsideChanged: 0 };
   }
   const baseline = await loadBaseline(cwd);
-  if (baseline) {
-    const keyOf = (i: ParsedIssue): BaselineKey => ({ tool: toolKey, file: relPosix(cwd, i.file), message: i.message });
-    const applied = applyBaseline(result.kept, keyOf, baseline);
-    result.kept = applied.kept;
-    result.baselineHidden = applied.suppressed;
-  }
-  if (getConfig().onlyChangedFiles) {
-    const changed = await getChangedFiles(cwd);
-    if (changed) {
-      const scoped = filterToChangedFiles(result.kept, changed, CASE_INSENSITIVE_PATHS);
-      result.kept = scoped.kept;
-      result.outsideChanged = scoped.hidden;
-    }
-  }
-  return result;
+  const changed = getConfig().onlyChangedFiles ? await getChangedFiles(cwd) : undefined;
+  return filterIssuesWith(cwd, toolKey, issues, { baseline, changed, caseInsensitive: CASE_INSENSITIVE_PATHS });
 }
 
 /**
@@ -953,8 +940,6 @@ function warnIfTslint(raw: string): void {
   }
 }
 
-/** Tools whose command depends on the selected Angular project. */
-const PROJECT_SCOPED: ReadonlySet<CliToolKey> = new Set(['ts-prune', 'eslint', 'stylelint', 'angular-template', 'madge']);
 
 /**
  * Run one CLI tool: resolve settings, package manager and Angular project, ask
@@ -1575,6 +1560,7 @@ async function exportReport(): Promise<void> {
 function clearAllDiagnostics(): void {
   store.clearAll();
   runStatus.clear();
+  updateCheckingContext();
   baselineHidden.clear();
   updateSummaryStatusBar();
   refreshHealthPanel();
@@ -2428,6 +2414,10 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(findingsTree, findingsView);
   void refreshFindingsNow();
 
+  // MCP: the bundled server for AI tools (provider on VS Code 1.101+, launcher copy kept current).
+  const aiConnect = new AiConnect(context, (message) => getOutputChannel(false).appendLine(`\n[Angular Code Quality] ${message}`));
+  context.subscriptions.push(aiConnect);
+
   const cmd = (id: string, fn: (...args: unknown[]) => unknown): vscode.Disposable =>
     vscode.commands.registerCommand(`angularCodeQualityToolkit.${id}`, fn);
 
@@ -2459,6 +2449,9 @@ export function activate(context: vscode.ExtensionContext): void {
     cmd('addEslintToAngular', () => addEslintToAngular()),
     cmd('runAllChecks', () => runAllChecks()),
     cmd('checkChanges', () => checkChanges()),
+    cmd('connectAiTools', async () => aiConnect.connect(await resolveFolder())),
+    // Internal (not in package.json): MCP connection details, for diagnostics and tests.
+    cmd('mcpInfo', () => aiConnect.info()),
     cmd('openFinding', openFindingCommand),
     cmd('findingsShowChanges', () => setFindingsScope('changes')),
     cmd('findingsShowAll', () => setFindingsScope('all')),

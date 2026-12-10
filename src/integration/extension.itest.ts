@@ -10,6 +10,7 @@ const EXTENSION_ID = 'arul1998.angular-code-quality-toolkit';
 const CONTRIBUTED_COMMANDS = [
   'angularCodeQualityToolkit.runDepcheck',
   'angularCodeQualityToolkit.checkChanges',
+  'angularCodeQualityToolkit.connectAiTools',
   'angularCodeQualityToolkit.openFinding',
   'angularCodeQualityToolkit.findingsShowChanges',
   'angularCodeQualityToolkit.findingsShowAll',
@@ -136,6 +137,23 @@ suite('Angular Code Quality Toolkit — integration', () => {
     for (const command of ['findingsShowChanges', 'findingsRefresh', 'findingsShowAll']) {
       await assert.doesNotReject(Promise.resolve(vscode.commands.executeCommand(`angularCodeQualityToolkit.${command}`)));
     }
+  });
+
+  test('MCP: the bundled server exists and the provider is registered where the API exists', async () => {
+    const extension = vscode.extensions.getExtension(EXTENSION_ID)!;
+    await extension.activate();
+    const providers = extension.packageJSON.contributes?.mcpServerDefinitionProviders ?? [];
+    assert.ok(providers.some((p: { id: string }) => p.id === 'angularCodeQuality.mcp'));
+    const info = (await vscode.commands.executeCommand('angularCodeQualityToolkit.mcpInfo')) as {
+      providerRegistered: boolean;
+      serverFile: string;
+      version: string;
+    };
+    assert.ok(fs.existsSync(info.serverFile), `missing ${info.serverFile}`);
+    assert.strictEqual(info.version, extension.packageJSON.version);
+    const hasApi = typeof (vscode as unknown as { lm?: { registerMcpServerDefinitionProvider?: unknown } }).lm
+      ?.registerMcpServerDefinitionProvider === 'function';
+    assert.strictEqual(info.providerRegistered, hasApi && !/cursor/i.test(vscode.env.appName));
   });
 
   test('clearDiagnostics runs without throwing', async () => {

@@ -1,8 +1,8 @@
 {
   "name": "angular-code-quality-toolkit",
   "displayName": "Angular Code Quality Toolkit",
-  "description": "Run ESLint, stylelint, knip and more on your Angular project from one sidebar: every finding lands in the Problems panel, with one-click install, auto-fix and quick fixes.",
-  "version": "0.11.0",
+  "description": "Check your Angular code before you commit: ESLint, stylelint, knip and built-in Angular checks, with problems grouped by file, one-click fixes, and an MCP server so Copilot, Cursor and Claude Code can run the checks too.",
+  "version": "0.12.0",
   "publisher": "arul1998",
   "icon": "assets/icon.png",
   "galleryBanner": {
@@ -33,7 +33,12 @@
     "knip",
     "madge",
     "circular dependencies",
-    "angular-eslint"
+    "angular-eslint",
+    "mcp",
+    "copilot",
+    "cursor",
+    "ai",
+    "lint"
   ],
   "homepage": "https://github.com/Arul1998/angular-code-quality-toolkit#readme",
   "bugs": {
@@ -254,6 +259,12 @@
         "command": "angularCodeQualityToolkit.openFinding",
         "title": "Open finding",
         "category": "Angular Code Quality"
+      },
+      {
+        "command": "angularCodeQualityToolkit.connectAiTools",
+        "title": "Connect AI tools (MCP)…",
+        "category": "Angular Code Quality",
+        "icon": "$(plug)"
       }
     ],
     "menus": {
@@ -397,6 +408,10 @@
         {
           "command": "angularCodeQualityToolkit.openFinding",
           "when": "false"
+        },
+        {
+          "command": "angularCodeQualityToolkit.connectAiTools",
+          "when": "workspaceFolderCount > 0"
         }
       ],
       "view/title": [
@@ -494,6 +509,16 @@
           "command": "angularCodeQualityToolkit.checkChanges",
           "when": "view == angularCodeQuality.tools",
           "group": "navigation@0"
+        },
+        {
+          "command": "angularCodeQualityToolkit.connectAiTools",
+          "when": "view == angularCodeQuality.tools",
+          "group": "1_setup@3"
+        },
+        {
+          "command": "angularCodeQualityToolkit.connectAiTools",
+          "when": "view == angularCodeQuality.findings",
+          "group": "2_ai@1"
         }
       ],
       "view/item/context": [
@@ -680,13 +705,23 @@
       },
       {
         "view": "angularCodeQuality.findings",
+        "contents": "Checking… Problems show up here, grouped by file, as each check finishes.",
+        "when": "workspaceFolderCount > 0 && angularCodeQuality.checking"
+      },
+      {
+        "view": "angularCodeQuality.findings",
         "contents": "No problems in the files you changed.\n[Check changes](command:angularCodeQualityToolkit.checkChanges)\n[Show all files](command:angularCodeQualityToolkit.findingsShowAll)",
-        "when": "workspaceFolderCount > 0 && angularCodeQuality.findingsScope == 'changes'"
+        "when": "workspaceFolderCount > 0 && !angularCodeQuality.checking && angularCodeQuality.hasRun && angularCodeQuality.findingsScope == 'changes'"
+      },
+      {
+        "view": "angularCodeQuality.findings",
+        "contents": "Your changed files haven't been checked yet. Problems in them show up here, grouped by file.\n[Check changes](command:angularCodeQualityToolkit.checkChanges)\n[Show all files](command:angularCodeQualityToolkit.findingsShowAll)",
+        "when": "workspaceFolderCount > 0 && !angularCodeQuality.checking && !angularCodeQuality.hasRun && angularCodeQuality.findingsScope == 'changes'"
       },
       {
         "view": "angularCodeQuality.findings",
         "contents": "Problems from the checks show up here, grouped by file. Click one to jump to the line.\n[Check changes](command:angularCodeQualityToolkit.checkChanges)\n[Run all checks](command:angularCodeQualityToolkit.runAllChecks)",
-        "when": "workspaceFolderCount > 0 && angularCodeQuality.findingsScope != 'changes'"
+        "when": "workspaceFolderCount > 0 && !angularCodeQuality.checking && angularCodeQuality.findingsScope != 'changes'"
       }
     ],
     "walkthroughs": [
@@ -753,6 +788,12 @@
           }
         ]
       }
+    ],
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "angularCodeQuality.mcp",
+        "label": "Angular Code Quality"
+      }
     ]
   },
   "scripts": {
@@ -784,5 +825,8 @@
     "ovsx": "^1.1.1",
     "typescript": "^5.3.0",
     "typescript-eslint": "^8.0.0"
+  },
+  "dependencies": {
+    "jsonc-parser": "^3.3.1"
   }
 }
