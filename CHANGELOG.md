@@ -15,6 +15,7 @@ All notable changes to the Angular Code Quality Toolkit extension are documented
 ### Fixed
 
 - The Findings list no longer says "No problems in the files you changed" before the checks have finished, which looked like a clean result. While checks run it now says **Checking…**, and before anything has run it says your changed files haven't been checked yet.
+- **Check changes** now finds your changed files when the project is opened through a different spelling of its path, such as a Windows short name, a `subst` drive or a symlinked folder. Git reported its own spelling of the repository root, so those files didn't match the findings.
 
 ### Internal
 
