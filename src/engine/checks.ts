@@ -12,7 +12,9 @@ import { readAngularWorkspace, resolvePackageManager } from './workspace';
 /**
  * Run checks headlessly (for the MCP server): the same selection, commands,
  * parsers and filters as the sidebar's "Run all checks", without the editor.
- * Read-only: never passes `--fix`, never installs. No vscode import.
+ * Never passes `--fix` and never installs; with `requireInstalled` it never
+ * downloads either. It does run the project's own lint scripts, which can write
+ * files (caches, reports, or anything else the script does). No vscode import.
  */
 
 /** Tools whose command depends on the selected Angular project. */
@@ -81,6 +83,22 @@ export interface ChecksResult {
 }
 
 const MAX_MESSAGE = 600;
+
+/**
+ * Make a command run only what's already installed. `npx --yes x` downloads a
+ * package named `x` when the project has no such bin (for `ng` that would be an
+ * unrelated package), and `bunx` does the same; `npx --no` and `bun run` don't.
+ * `pnpm exec`, `yarn exec` and package scripts never download.
+ */
+export function withoutDownloads(command: string): string {
+  if (command.startsWith('npx --yes ')) {
+    return `npx --no ${command.slice('npx --yes '.length)}`;
+  }
+  if (command.startsWith('bunx ')) {
+    return `bun run ${command.slice('bunx '.length)}`;
+  }
+  return command;
+}
 
 function tail(text: string): string {
   const trimmed = text.trim();
@@ -171,8 +189,11 @@ export async function runChecks(options: ChecksOptions): Promise<ChecksResult> {
         report.durationMs = Date.now() - started;
         continue;
       }
-      report.command = planned.plan.command;
-      const outcome = await executePlan(planned.plan, cwd, { signal: options.signal });
+      const plan = options.requireInstalled
+        ? { ...planned.plan, command: withoutDownloads(planned.plan.command) }
+        : planned.plan;
+      report.command = plan.command;
+      const outcome = await executePlan(plan, cwd, { signal: options.signal });
       report.durationMs = Date.now() - started;
       if (outcome.kind === 'canceled') {
         canceled = true;

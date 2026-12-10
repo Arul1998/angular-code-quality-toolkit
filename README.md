@@ -71,7 +71,7 @@ Problems also appear in VS Code's **Problems** panel and as squiggles in the edi
 
 ## Let your AI assistant run the checks (MCP)
 
-The extension includes an **MCP server**, so your AI assistant can run the checks itself, for example after it edits your code. It gets the same results you see in the sidebar. There are three tools, all **read-only**: they never fix, install or edit anything.
+The extension includes an **MCP server**, so your AI assistant can run the checks itself, for example after it edits your code. It gets the same results you see in the sidebar. The tools never fix, install or download anything, and never edit your files themselves.
 
 | Tool | What it does |
 | --- | --- |
@@ -87,7 +87,9 @@ The extension includes an **MCP server**, so your AI assistant can run the check
 
 Good to know:
 
-- **Results are never a false "all clear".** Each result has a `status`, so the assistant can tell a clean result from "nothing changed", "not a git repository", "bad base branch" or "a check failed".
+- **Results are never a false "all clear".** Each result has a `status`, so the assistant can tell a clean result from "nothing changed", "not a git repository", "bad base branch", "a check failed" or "no checks could run because the tools aren't installed".
+- **It runs your project's own lint commands.** Checking runs the same commands as the sidebar, including your `lint` / `lint:styles` scripts if you have them. Anything those scripts do still happens, such as writing a cache or report file, so keep `--fix` out of the scripts if you don't want the AI's checks to change code. Because of that, `check_changes` and `run_checks` aren't marked read-only, so editors that confirm tool calls will ask you first.
+- **Only your open project.** The server only checks the open workspace and folders inside it, never other projects on your computer.
 - **Safe to commit.** `.cursor/mcp.json` contains no paths from your computer.
 - **Updates don't break it.** The server lives in `~/.angular-code-quality/mcp`, and the extension keeps that copy up to date.
 - **Settings.** The server follows the baseline file and the project's `.vscode/settings.json`. It can't see your personal (user-level) editor settings, so put team settings in the project.
@@ -213,7 +215,7 @@ npm install --save-dev madge @angular-eslint/eslint-plugin-template @angular-esl
 <summary>Questions people ask</summary>
 
 **Can the AI tools change my code?**
-No. The MCP tools only run checks and report what they find. They never fix, install or edit anything. Your assistant may still edit code itself, as usual, and can then run `check_changes` to see if it introduced problems.
+The MCP tools never fix, install or edit anything themselves. They run your project's lint commands and report what they find. If your own `lint` script includes `--fix` or writes files, that still happens, just as it would in a terminal. Your assistant may still edit code itself, as usual, and can then run `check_changes` to see if it introduced problems.
 
 **Does it find unused CSS?**
 No. Angular keeps each component's styles separate, which makes "unused CSS" very hard to detect reliably. stylelint checks your CSS for mistakes instead.

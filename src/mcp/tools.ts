@@ -14,9 +14,11 @@ import { TOOLS, TOOL_KEYS, isToolKey, selectChecks } from '../tools';
 import { ToolCallContext, ToolDefinition, ToolResult } from './protocol';
 
 /**
- * The MCP tools: check_changes, run_checks and list_tools. All read-only: they
- * run the project's own linters (never with --fix), never install anything and
- * never edit files. Results use the same selection, baseline and changed-file
+ * The MCP tools: check_changes, run_checks and list_tools. They never pass --fix,
+ * never install or download anything and never edit files themselves. The
+ * checks do run the project's own lint commands and scripts, which can write
+ * files (caches, reports, or whatever a script does), so check_changes and
+ * run_checks are not marked read-only. list_tools runs nothing. Results use the same selection, baseline and changed-file
  * rules as the sidebar.
  */
 
@@ -54,7 +56,7 @@ export interface ServerDefaults {
 const FOLDER_PROP = {
   type: 'string',
   description:
-    'Absolute path of the Angular project folder (the one with package.json / angular.json). Defaults to the open workspace.',
+    'Absolute path of the Angular project folder (the one with package.json / angular.json). Must be the open workspace or a folder inside it. Defaults to the open workspace.',
 };
 const TOOLS_PROP = {
   type: 'array',
@@ -111,25 +113,66 @@ function maxArg(args: Record<string, unknown>): number {
   return Math.min(value, MAX_FINDINGS_LIMIT);
 }
 
-/** Folder: argument, else --workspace, else the client's first root, else the server's cwd. */
+/** Real path (symlinks and junctions resolved), compared case-insensitively where the file system is. */
+function realKey(p: string): string | undefined {
+  try {
+    const real = fs.realpathSync.native(path.resolve(p));
+    return CASE_INSENSITIVE ? real.toLowerCase() : real;
+  } catch {
+    return undefined;
+  }
+}
+
+function isInside(folder: string, root: string): boolean {
+  const rel = path.relative(root, folder);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+/**
+ * The folders the server may check: the --workspace folder and the client's
+ * roots; when the client gives neither, the folder the server was started in.
+ * Checking runs the project's own lint scripts, so a "folder" argument outside
+ * these is refused: an assistant can't point the server at some other project
+ * on disk.
+ */
+export async function workspaceRoots(defaults: ServerDefaults, ctx: Pick<ToolCallContext, 'roots'>): Promise<string[]> {
+  const roots: string[] = [];
+  if (defaults.workspace && !defaults.workspace.includes('${')) {
+    roots.push(path.resolve(defaults.workspace));
+  }
+  for (const root of await ctx.roots()) {
+    roots.push(path.resolve(root));
+  }
+  if (roots.length === 0) {
+    roots.push(path.resolve(defaults.cwd));
+  }
+  return roots;
+}
+
+/** Folder: argument (inside the workspace), else --workspace, else the client's first root, else the server's cwd. */
 async function resolveFolder(
   args: Record<string, unknown>,
   defaults: ServerDefaults,
   ctx: ToolCallContext
 ): Promise<{ folder: string } | { error: string }> {
   const given = optionalString(args, 'folder');
-  let folder = given;
-  if (!folder && defaults.workspace && !defaults.workspace.includes('${')) {
-    folder = defaults.workspace;
-  }
-  if (!folder) {
-    folder = (await ctx.roots())[0];
-  }
-  folder ??= defaults.cwd;
-  if (given && !path.isAbsolute(given)) {
+  if (given !== undefined && !path.isAbsolute(given)) {
     return { error: `"folder" must be an absolute path (got "${given}").` };
   }
-  folder = path.resolve(folder);
+  const roots = await workspaceRoots(defaults, ctx);
+  const folder = path.resolve(given ?? roots[0]);
+  if (given !== undefined) {
+    const key = realKey(folder);
+    const inside = key !== undefined && roots.some((root) => {
+      const rootKey = realKey(root);
+      return rootKey !== undefined && isInside(key, rootKey);
+    });
+    if (key !== undefined && !inside) {
+      return {
+        error: `${folder} is outside the open workspace (${roots.join(', ')}), so it can't be checked: checking runs that project's own lint scripts. Open it as the workspace, or pass a folder inside it.`,
+      };
+    }
+  }
   let isDir = false;
   try {
     isDir = fs.statSync(folder).isDirectory();
@@ -192,9 +235,12 @@ function checksResult(
   maxFindings: number,
   settings: ResolvedSettings
 ): ToolResult {
-  const ran = run.tools.filter((t) => run.selection.run.includes(t.tool));
-  const ok = ran.filter((t) => t.status === 'ok');
-  const notOk = ran.filter((t) => t.status !== 'ok' && t.status !== 'canceled');
+  const selected = run.tools.filter((t) => run.selection.run.includes(t.tool));
+  // Attempted = the check's command actually ran (or was planned and failed).
+  // Skipped / not installed / not set up were never attempted.
+  const attempted = selected.filter((t) => t.status === 'ok' || t.status === 'failed');
+  const ok = attempted.filter((t) => t.status === 'ok');
+  const notOk = selected.filter((t) => t.status !== 'ok' && t.status !== 'canceled');
   const groups = groupFindingsByFile(folder, run.findings, { caseInsensitive: CASE_INSENSITIVE });
 
   let remaining = maxFindings;
@@ -237,15 +283,18 @@ function checksResult(
   if (run.canceled) {
     return failure('canceled', 'The check was canceled before it finished.', data);
   }
-  if (run.selection.run.length === 0) {
+  if (attempted.length === 0) {
+    const why = selected.length
+      ? `none of the selected checks could run (${selected.map((t) => `${t.label}: ${t.message ?? t.status}`).join(' ')})`
+      : 'none of the code-quality tools are installed in this project';
     return failure(
       'no-tools',
-      'No checks ran: none of the code-quality tools are installed in this project (see "tools"). Nothing is known about the code.',
+      `No checks ran: ${why}. Nothing is known about the code. Install the tools (list_tools shows what's missing) and try again.`,
       data
     );
   }
   if (ok.length === 0) {
-    return failure('checks-failed', `Every check failed, so nothing is known about the code.${failedNote}`, data);
+    return failure('checks-failed', `Every check that ran failed, so nothing is known about the code.${failedNote}`, data);
   }
   const found = total > 0 ? `${describeGroups(groups)} ${scopeWords}.` : `No problems ${scopeWords}.`;
   if (notOk.length > 0) {
@@ -281,7 +330,7 @@ export function createTools(defaults: ServerDefaults): ToolDefinition[] {
     name: 'check_changes',
     title: 'Check changed files',
     description:
-      'Run the Angular code-quality checks (ESLint, stylelint, knip, built-in Angular checks… whatever the project has) and report the problems in files changed in git: edited, staged and untracked files, plus commits since the base ref when one is set. Returns findings grouped by file with 1-based line/column. Read-only. "status" tells clean results apart from no changes, missing git, a bad base ref or failed checks.',
+      'Run the Angular code-quality checks (ESLint, stylelint, knip, built-in Angular checks… whatever the project has) and report the problems in files changed in git: edited, staged and untracked files, plus commits since the base ref when one is set. Returns findings grouped by file with 1-based line/column. Never fixes, installs or edits files itself, but runs the project\'s own lint commands and scripts, which may write files such as caches. "status" tells clean results apart from no changes, missing git, a bad base ref or failed checks.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -297,7 +346,7 @@ export function createTools(defaults: ServerDefaults): ToolDefinition[] {
       },
       additionalProperties: false,
     },
-    annotations: { title: 'Check changed files', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { title: 'Check changed files', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     handler: (args, ctx) =>
       guard(async () => {
         const resolved = await resolveFolder(args, defaults, ctx);
@@ -352,13 +401,13 @@ export function createTools(defaults: ServerDefaults): ToolDefinition[] {
     name: 'run_checks',
     title: 'Run all checks',
     description:
-      'Run the Angular code-quality checks on the whole project, like "Run all checks" in the editor (honours the baseline file and the project\'s angularCodeQuality settings). Returns findings grouped by file with 1-based line/column and the outcome of each check. Read-only: never fixes, installs or edits.',
+      'Run the Angular code-quality checks on the whole project, like "Run all checks" in the editor (honours the baseline file and the project\'s angularCodeQuality settings). Returns findings grouped by file with 1-based line/column and the outcome of each check. Never fixes, installs or edits files itself, but runs the project\'s own lint commands and scripts, which may write files such as caches.',
     inputSchema: {
       type: 'object',
       properties: { folder: FOLDER_PROP, tools: TOOLS_PROP, project: PROJECT_PROP, max_findings: MAX_PROP },
       additionalProperties: false,
     },
-    annotations: { title: 'Run all checks', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { title: 'Run all checks', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     handler: (args, ctx) =>
       guard(async () => {
         const resolved = await resolveFolder(args, defaults, ctx);

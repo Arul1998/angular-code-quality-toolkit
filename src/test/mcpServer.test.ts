@@ -4,6 +4,7 @@ import { ChildProcess, spawn } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { withoutDownloads } from '../engine/checks';
 import { McpServer, ToolDefinition, fileUriToPath } from '../mcp/protocol';
 
 type Msg = Record<string, any>;
@@ -175,4 +176,77 @@ test('server process: clear statuses when nothing can be verified', async () => 
   } finally {
     child.kill();
   }
+});
+
+test('server process: checks that never ran are no-tools, not checks-failed', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acq-mcp-'));
+  fs.writeFileSync(path.join(dir, 'package.json'), '{"name":"x","devDependencies":{"eslint":"^9.0.0","knip":"^5.0.0"}}');
+  // Yarn PnP: no node_modules, so whether a tool is installed can't be confirmed.
+  fs.writeFileSync(path.join(dir, '.pnp.cjs'), '');
+  const { child, call } = startServer(dir);
+
+  try {
+    await call('initialize', { protocolVersion: '2025-06-18', capabilities: {} });
+
+    // Before the fix, the default selection (ESLint in a PnP project) came back "checks-failed".
+    const auto = await call('tools/call', { name: 'run_checks', arguments: {} });
+    assert.equal(auto.result.structuredContent.status, 'no-tools');
+
+    // Asked for explicitly, but not confirmed installed: skipped, never attempted.
+    const asked = await call('tools/call', { name: 'run_checks', arguments: { tools: ['eslint', 'knip'] } });
+    assert.equal(asked.result.isError, true);
+    assert.equal(asked.result.structuredContent.status, 'no-tools');
+    assert.match(asked.result.content[0].text, /No checks ran: none of the selected checks could run/);
+    const statuses = asked.result.structuredContent.tools.map((t: Msg) => t.status);
+    assert.deepEqual([...new Set(statuses)], ['skipped']);
+
+    // The same through the project's "checks" setting.
+    fs.mkdirSync(path.join(dir, '.vscode'));
+    fs.writeFileSync(path.join(dir, '.vscode', 'settings.json'), '{ "angularCodeQuality.checks": ["eslint"] }');
+    const fromSettings = await call('tools/call', { name: 'run_checks', arguments: {} });
+    assert.equal(fromSettings.result.structuredContent.status, 'no-tools');
+
+    // check_changes and run_checks run project scripts, so they aren't advertised as read-only.
+    const tools = (await call('tools/list')).result.tools as Msg[];
+    const hint = (name: string) => tools.find((t) => t.name === name)!.annotations.readOnlyHint;
+    assert.equal(hint('run_checks'), false);
+    assert.equal(hint('check_changes'), false);
+    assert.equal(hint('list_tools'), true);
+  } finally {
+    child.kill();
+  }
+});
+
+test('server process: folders outside the workspace are refused', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acq-mcp-'));
+  const app = path.join(dir, 'apps', 'web');
+  fs.mkdirSync(app, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'package.json'), '{"name":"root"}');
+  fs.writeFileSync(path.join(app, 'package.json'), '{"name":"web"}');
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), 'acq-other-'));
+  fs.writeFileSync(path.join(other, 'package.json'), '{"name":"other"}');
+  const { child, call } = startServer(dir);
+  try {
+    await call('initialize', { protocolVersion: '2025-06-18', capabilities: {} });
+
+    const inside = await call('tools/call', { name: 'list_tools', arguments: { folder: app } });
+    assert.equal(inside.result.structuredContent.status, 'ok');
+    assert.equal(inside.result.structuredContent.folder, app);
+
+    for (const folder of [other, path.join(dir, '..', path.basename(other))]) {
+      const outside = await call('tools/call', { name: 'run_checks', arguments: { folder } });
+      assert.equal(outside.result.isError, true);
+      assert.equal(outside.result.structuredContent.status, 'invalid-folder');
+      assert.match(outside.result.content[0].text, /outside the open workspace/);
+    }
+  } finally {
+    child.kill();
+  }
+});
+
+test('MCP commands never download packages', () => {
+  assert.equal(withoutDownloads('npx --yes ng lint app --format json'), 'npx --no ng lint app --format json');
+  assert.equal(withoutDownloads('bunx knip --reporter json'), 'bun run knip --reporter json');
+  assert.equal(withoutDownloads('pnpm exec eslint src'), 'pnpm exec eslint src');
+  assert.equal(withoutDownloads('npm run lint -- --format json'), 'npm run lint -- --format json');
 });

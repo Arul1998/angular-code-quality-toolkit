@@ -16,8 +16,9 @@ export const SERVER_VERSION = typeof ACQ_VERSION === 'string' ? ACQ_VERSION : '0
 const INSTRUCTIONS =
   'Angular Code Quality runs the project\'s own linters and checks (ESLint, stylelint, knip, built-in Angular checks and others) and reports findings grouped by file. ' +
   'Use check_changes after editing code to check just the changed files; run_checks for the whole project; list_tools to see what is installed. ' +
-  'Always read "status": only "clean" means the checks ran and found nothing. "partial" means some checks failed; "no-changes", "not-a-git-repo", "git-missing", "invalid-base-ref", "checks-failed" and "no-tools" mean nothing was verified. ' +
-  'These tools are read-only.';
+  'Always read "status": only "clean" means the checks ran and found nothing. "partial" means some checks failed or couldn\'t run; "checks-failed" means every check that ran failed; "no-tools" means no check could run (tools not installed); "no-changes", "not-a-git-repo", "git-missing" and "invalid-base-ref" mean nothing was checked. None of those is a verdict on the code. ' +
+  'They never fix, install or edit files themselves, but check_changes and run_checks run the project\'s own lint commands and scripts, which may write files such as caches. ' +
+  'They only check the open workspace (or a folder inside it).';
 
 export function parseArgs(argv: readonly string[]): { workspace?: string } {
   const i = argv.indexOf('--workspace');
