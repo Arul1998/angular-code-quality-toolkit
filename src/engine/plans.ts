@@ -18,6 +18,7 @@ import {
   templateGlobsForProject,
 } from '../angularWorkspace';
 import { PackageManager, addDevCommand, binRunner, scriptCommand } from '../packageManager';
+import { eslintEnvFor } from './eslintConfig';
 import { fileExists, readText } from './workspace';
 
 /**
@@ -289,6 +290,7 @@ function planTemplateLint(ctx: PlanContext): PlanResult {
     globs = templateGlobsForProject(project);
   }
   const json = settings.eslintUseJson ? ' --format json' : '';
+  const env = eslintEnvFor(cwd);
   return plan({
     toolKey: 'angular-template',
     label: 'Angular templates',
@@ -299,6 +301,8 @@ function planTemplateLint(ctx: PlanContext): PlanResult {
     packageManager: pm,
     installHint: `Install it with: ${addDevCommand(pm, '@angular-eslint/eslint-plugin-template @angular-eslint/template-parser')}`,
     parse: (raw) => parseEslintOutput(raw, cwd),
+    // Read a legacy .eslintrc / flat config the way `ng lint` does.
+    ...(env ? { env } : {}),
   });
 }
 
@@ -345,10 +349,15 @@ export function fileFixPlan(
   cwd: string,
   pm: PackageManager,
   relPath: string
-): { command: string; parse: (raw: string) => ParsedIssue[] } {
+): { command: string; parse: (raw: string) => ParsedIssue[]; env?: Record<string, string> } {
   const rel = shellArg(relPath);
   if (key === 'stylelint') {
     return { command: `${binRunner(pm)} stylelint ${rel} --fix --formatter json`, parse: (raw) => parseStylelintOutput(raw, cwd) };
   }
-  return { command: `${binRunner(pm)} eslint ${rel} --fix --format json`, parse: (raw) => parseEslintOutput(raw, cwd) };
+  const env = eslintEnvFor(cwd);
+  return {
+    command: `${binRunner(pm)} eslint ${rel} --fix --format json`,
+    parse: (raw) => parseEslintOutput(raw, cwd),
+    ...(env ? { env } : {}),
+  };
 }

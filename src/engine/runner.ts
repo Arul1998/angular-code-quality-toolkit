@@ -32,6 +32,31 @@ export interface ExecuteOptions {
   onStart?: () => void;
 }
 
+/**
+ * Parse a finished command's findings. Normally they're on stdout (or on
+ * stderr when stdout is empty). stylelint 16+ prints its report on stderr, so
+ * through a package script stdout holds only npm's "> name lint:styles" header:
+ * when the command failed and stdout has no findings, stderr is parsed too. A
+ * clean run (exit 0) never reads stderr, so warnings there can't become findings.
+ */
+export function parseToolOutput(
+  result: Pick<ToolResult, 'stdout' | 'stderr' | 'code'>,
+  parse: (raw: string) => ParsedIssue[]
+): { issues: ParsedIssue[]; raw: string } {
+  const stdout = result.stdout.trim();
+  const stderr = result.stderr.trim();
+  const raw = stdout || stderr;
+  const issues = parse(raw);
+  if (issues.length === 0 && stdout && stderr && result.code !== 0 && result.code !== null) {
+    const fromStderr = parse(stderr);
+    if (fromStderr.length > 0) {
+      return { issues: fromStderr, raw: stderr };
+    }
+    return { issues, raw: `${stdout}\n${stderr}` };
+  }
+  return { issues, raw };
+}
+
 /** Classify a finished run (exported for tests). */
 export function classifyResult(result: ToolResult, parse: (raw: string) => ParsedIssue[]): RunOutcome {
   if (result.canceled) {
@@ -40,8 +65,7 @@ export function classifyResult(result: ToolResult, parse: (raw: string) => Parse
   if (isToolMissing(result)) {
     return { kind: 'missing', preflight: false };
   }
-  const raw = result.stdout.trim() || result.stderr.trim();
-  const issues = parse(raw);
+  const { issues, raw } = parseToolOutput(result, parse);
   // A non-zero exit with nothing parseable almost always means the command
   // itself errored (e.g. `ng lint` rejecting `--format json`, a bad config, or a
   // crash) rather than a clean project. Never report that as clean.

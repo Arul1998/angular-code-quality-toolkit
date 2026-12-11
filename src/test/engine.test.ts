@@ -6,7 +6,8 @@ import * as path from 'path';
 import { parseAngularJson } from '../angularWorkspace';
 import { PlanContext, PlanSettings, buildToolPlan, fileFixPlan, shellArg } from '../engine/plans';
 import { isToolMissing, spawnCommand } from '../engine/process';
-import { classifyResult, collectSourceFiles, executePlan } from '../engine/runner';
+import { classifyResult, collectSourceFiles, executePlan, parseToolOutput } from '../engine/runner';
+import { parseStylelintOutput } from '../diagnostics';
 import { resolvePackageManager } from '../engine/workspace';
 
 const SETTINGS: PlanSettings = {
@@ -238,4 +239,29 @@ test('collectSourceFiles reads .ts/.html and skips build output and dependencies
   controller.abort();
   assert.equal(await collectSourceFiles(cwd, controller.signal), undefined);
   assert.equal((await collectSourceFiles(cwd, undefined, 1))!.length, 1, 'stops at the limit');
+});
+
+test('stylelint 16+ through a package script: the report on stderr is parsed', () => {
+  const cwd = path.resolve(os.tmpdir(), 'acq-proj');
+  const file = path.join(cwd, 'src', 'a.scss');
+  const report = JSON.stringify([
+    { source: file, warnings: [{ line: 2, column: 10, severity: 'error', text: 'Expected "#FFFFFF" to be "#FFF" (color-hex-length)', rule: 'color-hex-length' }] },
+  ]);
+  const parse = (raw: string) => parseStylelintOutput(raw, cwd);
+  const npmHeader = '> app@1.0.0 lint:styles\n> stylelint "src/**/*.scss" --formatter json';
+  const base = { stdout: npmHeader, stderr: report, canceled: false };
+
+  const outcome = classifyResult({ ...base, code: 2 }, parse);
+  assert.equal(outcome.kind, 'ok');
+  assert.deepEqual(outcome.kind === 'ok' && outcome.issues.map((i) => [i.file, i.line, i.message]), [
+    [file, 1, 'Expected "#FFFFFF" to be "#FFF" (color-hex-length)'],
+  ]);
+  // Plain `npx stylelint` (empty stdout) still works, and so do tools reporting on stdout.
+  assert.equal(parseToolOutput({ stdout: '', stderr: report, code: 2 }, parse).issues.length, 1);
+  assert.equal(parseToolOutput({ stdout: report, stderr: 'DeprecationWarning', code: 2 }, parse).issues.length, 1);
+  // A clean run never reads stderr; a failure with nothing parseable anywhere is still a failure.
+  assert.equal(parseToolOutput({ stdout: npmHeader, stderr: report, code: 0 }, parse).issues.length, 0);
+  const failed = classifyResult({ ...base, stderr: 'Error: No configuration provided', code: 2 }, parse);
+  assert.equal(failed.kind, 'failed');
+  assert.match(failed.kind === 'failed' ? failed.raw : '', /lint:styles[\s\S]*No configuration provided/);
 });

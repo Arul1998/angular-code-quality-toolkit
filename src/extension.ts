@@ -52,7 +52,7 @@ import { FindingsStore, ScanTicket } from './findingsStore';
 import { isToolMissing, spawnCommand } from './engine/process';
 import { CliToolKey, FileFixToolKey, PlanSettings, ToolPlan, fileFixPlan } from './engine/plans';
 import { FILE_SCOPED_TOOLS, planToolRun } from './engine/changedPlans';
-import { MAX_SOURCE_FILES, detectToolInstall, executePlan, scanAngular } from './engine/runner';
+import { MAX_SOURCE_FILES, detectToolInstall, executePlan, parseToolOutput, scanAngular } from './engine/runner';
 import {
   readAngularWorkspace as readAngularWorkspaceFromDisk,
   resolvePackageManager as resolvePackageManagerFromDisk,
@@ -2337,15 +2337,14 @@ async function fixFile(uri: vscode.Uri, key: ToolKey): Promise<void> {
   const name = path.basename(uri.fsPath);
   const result = await vscode.window.withProgress(
     { location: vscode.ProgressLocation.Window, title: `Angular Code Quality: fixing ${name}…` },
-    () => spawnCommand(fixPlan.command, cwd, { onOutput: (chunk) => output.append(chunk) })
+    () => spawnCommand(fixPlan.command, cwd, { onOutput: (chunk) => output.append(chunk), env: fixPlan.env })
   );
 
   if (isToolMissing(result)) {
     notifyToolMissing(toolForInstall, folder, false);
     return;
   }
-  const raw = result.stdout.trim() || result.stderr.trim();
-  const issues = fixPlan.parse(raw).filter((i) => isSameFile(i.file, uri));
+  const issues = parseToolOutput(result, fixPlan.parse).issues.filter((i) => isSameFile(i.file, uri));
   if (issues.length === 0 && result.code !== 0 && result.code !== null) {
     notifyToolFailed(key, `Angular Code Quality — couldn't fix ${name} (exit code ${result.code}). See the output channel.`, false);
     return;

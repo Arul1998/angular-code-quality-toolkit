@@ -4,9 +4,11 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { parseAngularJson } from '../angularWorkspace';
-import { MAX_CHANGED_FILES, buildChangedFilesPlan, eslintConfigMode, planToolRun } from '../engine/changedPlans';
+import { MAX_CHANGED_FILES, buildChangedFilesPlan, planToolRun } from '../engine/changedPlans';
+import { eslintConfigMode } from '../engine/eslintConfig';
 import { runChecks } from '../engine/checks';
-import { PlanContext, PlanSettings } from '../engine/plans';
+import { PlanContext, PlanSettings, buildToolPlan, fileFixPlan } from '../engine/plans';
+import { spawnCommand } from '../engine/process';
 import { readWorkspaceSettings } from '../engine/settings';
 import { FindingsStore } from '../findingsStore';
 import { compileGlobs } from '../globMatch';
@@ -286,4 +288,41 @@ test('headless check: ESLint lints only the changed files and reports its scope'
   assert.equal(run.findings[0].issue.message, 'Fake problem (fake)');
   const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.deepEqual(calls, [{ files: ['src/app/a.ts'], flat: 'false' }]);
+});
+
+// --- ESLint 9 with a legacy .eslintrc: template lint and the single-file quick fix ---------
+
+test('template lint and the quick fix read the ESLint config the way ng lint does', async () => {
+  const cases: [string, Record<string, string>, Record<string, string> | undefined][] = [
+    ['ESLint 9 + .eslintrc', {}, { ESLINT_USE_FLAT_CONFIG: 'false' }],
+    ['ESLint 9 + eslint.config.js', { '.eslintrc.json': '', 'eslint.config.js': '' }, undefined],
+    ['ESLint 8.57 + eslint.config.js', { 'eslint.config.js': '', 'node_modules/eslint/package.json': JSON.stringify({ version: '8.57.1' }) }, { ESLINT_USE_FLAT_CONFIG: 'true' }],
+    ['ESLint 8 + .eslintrc', { 'node_modules/eslint/package.json': JSON.stringify({ version: '8.56.0' }) }, undefined],
+    ['ESLint not installed', { 'node_modules/eslint/package.json': '' }, undefined],
+  ];
+  for (const [name, overrides, env] of cases) {
+    const cwd = angularEslintProject(overrides);
+    if (overrides['.eslintrc.json'] === '') {
+      fs.rmSync(path.join(cwd, '.eslintrc.json'));
+    }
+    if (overrides['node_modules/eslint/package.json'] === '') {
+      fs.rmSync(path.join(cwd, 'node_modules'), { recursive: true });
+    }
+    const full = await buildToolPlan('angular-template', ctx(cwd));
+    assert.ok(full.ok, name);
+    assert.deepEqual(full.plan.env, env, `${name}: template lint`);
+    assert.deepEqual(fileFixPlan('eslint', cwd, 'npm', 'src/app/a.ts').env, env, `${name}: ESLint quick fix`);
+    assert.deepEqual(fileFixPlan('angular-template', cwd, 'npm', 'src/app/a.html').env, env, `${name}: template quick fix`);
+    assert.equal(fileFixPlan('stylelint', cwd, 'npm', 'src/styles.scss').env, undefined, `${name}: stylelint`);
+    const changed = await planToolRun('angular-template', ctx(cwd), abs(cwd, 'src/app/a.html'));
+    assert.ok(changed.ok && changed.scope === 'changed-files', name);
+    assert.deepEqual(changed.plan.env, env, `${name}: changed-files template lint`);
+  }
+});
+
+test('commands get the extra environment on top of the current one', async () => {
+  const result = await spawnCommand(`node -e "console.log(process.env.ACQ_TEST_ENV + ':' + Boolean(process.env.PATH))"`, os.tmpdir(), {
+    env: { ACQ_TEST_ENV: 'yes' },
+  });
+  assert.equal(result.stdout.trim(), 'yes:true');
 });

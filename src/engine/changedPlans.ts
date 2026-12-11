@@ -3,6 +3,7 @@ import * as path from 'path';
 import { AngularProject, styleGlobsForProject, templateGlobsForProject } from '../angularWorkspace';
 import { ParsedIssue, ToolKey, parseEslintOutput, parseStylelintOutput } from '../diagnostics';
 import { compileGlobs } from '../globMatch';
+import { eslintConfigMode, eslintEnvFor, installedVersion } from './eslintConfig';
 import { binRunner } from '../packageManager';
 import { CliToolKey, PlanContext, PlanProblem, ToolPlan, buildToolPlan, shellArg } from './plans';
 import { readText } from './workspace';
@@ -25,8 +26,6 @@ export const FILE_SCOPED_TOOLS: ReadonlySet<ToolKey> = new Set<ToolKey>(['eslint
 export const MAX_CHANGED_FILES = 150;
 const MAX_COMMAND_LENGTH = 7000;
 
-const FLAT_CONFIGS = ['eslint.config.js', 'eslint.config.mjs', 'eslint.config.cjs', 'eslint.config.ts', 'eslint.config.mts', 'eslint.config.cts'];
-const LEGACY_CONFIGS = ['.eslintrc', '.eslintrc.js', '.eslintrc.cjs', '.eslintrc.json', '.eslintrc.yaml', '.eslintrc.yml'];
 
 export type ChangedPlanResult =
   /** `files` is what gets linted; when empty there is nothing to run (no changed file is linted by this tool). */
@@ -43,73 +42,6 @@ function isIgnoredFileWarning(issue: ParsedIssue): boolean {
 }
 
 /** Version of a package installed in `cwd` or a parent folder's node_modules. */
-export function installedVersion(cwd: string, pkg: string): string | undefined {
-  let dir = path.resolve(cwd);
-  for (;;) {
-    try {
-      const text = fs.readFileSync(path.join(dir, 'node_modules', ...pkg.split('/'), 'package.json'), 'utf8');
-      const version = (JSON.parse(text) as { version?: unknown }).version;
-      return typeof version === 'string' ? version : undefined;
-    } catch {
-      // not here
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) {
-      return undefined;
-    }
-    dir = parent;
-  }
-}
-
-function major(version: string | undefined): number | undefined {
-  const m = version ? /^(\d+)\.(\d+)/.exec(version) : null;
-  return m ? Number(m[1]) : undefined;
-}
-
-function minor(version: string | undefined): number {
-  const m = version ? /^\d+\.(\d+)/.exec(version) : null;
-  return m ? Number(m[1]) : 0;
-}
-
-/**
- * How `@angular-eslint/builder:lint` runs ESLint in `cwd`: flat config when an
- * eslint.config.* file exists, else the legacy .eslintrc. ESLint 9 needs
- * ESLINT_USE_FLAT_CONFIG=false for the legacy format (what the builder does),
- * and ESLint 8.57+ needs ESLINT_USE_FLAT_CONFIG=true for a flat config.
- */
-export function eslintConfigMode(
-  cwd: string,
-  eslintVersion: string | undefined,
-  hasPackageJsonConfig: boolean
-): { ok: true; env?: Record<string, string>; flat: boolean } | { ok: false; reason: string } {
-  const exists = (name: string) => fs.existsSync(path.join(cwd, name));
-  const flat = FLAT_CONFIGS.some(exists);
-  const legacy = LEGACY_CONFIGS.some(exists) || hasPackageJsonConfig;
-  const v = major(eslintVersion);
-  if (v === undefined) {
-    return { ok: false, reason: "ESLint's version couldn't be read from node_modules" };
-  }
-  if (flat) {
-    if (v >= 9) {
-      return { ok: true, flat: true };
-    }
-    if (v === 8 && minor(eslintVersion) >= 57) {
-      return { ok: true, flat: true, env: { ESLINT_USE_FLAT_CONFIG: 'true' } };
-    }
-    return { ok: false, reason: `ESLint ${eslintVersion} can't be pointed at eslint.config.* reliably` };
-  }
-  if (legacy) {
-    if (v <= 8) {
-      return { ok: true, flat: false };
-    }
-    if (v === 9) {
-      return { ok: true, flat: false, env: { ESLINT_USE_FLAT_CONFIG: 'false' } };
-    }
-    return { ok: false, reason: `ESLint ${eslintVersion} no longer reads .eslintrc files` };
-  }
-  return { ok: false, reason: 'no ESLint config file in the project folder' };
-}
-
 interface ChangedSplit {
   /** Changed files the tool would lint (absolute; deleted ones included, to clear their findings). */
   target: string[];
@@ -273,6 +205,7 @@ function changedTemplatePlan(ctx: PlanContext, changed: readonly string[]): Chan
     return fallback("the template globs use syntax this can't match exactly");
   }
   const json = settings.eslintUseJson ? ' --format json' : '';
+  const env = eslintEnvFor(cwd);
   // Same command as the full run (eslint on the globs), with the files instead.
   const command = split.existing.length
     ? `${binRunner(pm)} eslint ${fileArgs(cwd, split.existing)} --no-error-on-unmatched-pattern${json}`
@@ -293,6 +226,7 @@ function changedTemplatePlan(ctx: PlanContext, changed: readonly string[]): Chan
       parse: (raw) => parseEslintOutput(raw, cwd).filter((i) => !isIgnoredFileWarning(i)),
       notes: [],
       warnings: [],
+      ...(env ? { env } : {}),
       targetFiles: split.target,
     },
   };
