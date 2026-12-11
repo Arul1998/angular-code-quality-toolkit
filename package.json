@@ -2,7 +2,7 @@
   "name": "angular-code-quality-toolkit",
   "displayName": "Angular Code Quality Toolkit",
   "description": "Check your Angular code before you commit: ESLint, stylelint, knip and built-in Angular checks, with problems grouped by file, one-click fixes, and an MCP server so Copilot, Cursor and Claude Code can run the checks too.",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "publisher": "arul1998",
   "icon": "assets/icon.png",
   "galleryBanner": {

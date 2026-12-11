@@ -4,6 +4,8 @@ All notable changes to the Angular Code Quality Toolkit extension are documented
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-11
+
 ### Fixed
 
 - **ESLint 9 projects that still use `.eslintrc`.** The Templates check and the "Fix all auto-fixable ESLint problems in this file" quick fix failed there with "ESLint couldn't find an eslint.config.(js|mjs|cjs) file", because they run `eslint` directly and, unlike `ng lint`, didn't tell ESLint 9 to read the legacy config. They now set `ESLINT_USE_FLAT_CONFIG=false` in that case (and `true` for ESLint 8.57+ with an `eslint.config.*`), the same way `@angular-eslint/builder` does. Flat-config projects run as before.
