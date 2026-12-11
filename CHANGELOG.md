@@ -4,6 +4,10 @@ All notable changes to the Angular Code Quality Toolkit extension are documented
 
 ## [Unreleased]
 
+### Changed
+
+- **Faster Check changes.** ESLint, the template lint and stylelint now lint only your changed files when the project's setup makes that reliable: an `@angular-eslint/builder:lint` target whose only option is `lintFilePatterns` (run by `ng lint` or a `lint` script that is exactly `ng lint [project]`), an ESLint config that matches the installed ESLint version, and no `lint:styles` / `stylelint` script. They use the same config and file patterns as a full run, so the findings are the same. Anything else (custom lint scripts, other builders, extra target options, patterns with `!` or `[...]`, more than 150 changed files) falls back to the whole-project run, filtered as before; the output channel says which one ran and why. knip, madge, ts-prune, depcheck and the built-in Angular checks still check the whole project. The baseline and the changed-files rules (staged, unstaged, untracked, `changedFilesBase`) are unchanged. In the sidebar a changed-files run only replaces the findings of the files it checked, and isn't recorded as a Health report snapshot. The MCP `check_changes` tool does the same and reports each tool's `scope` (`changed-files` or `project`), `filesChecked` and `fullScanReason`.
+
 ## [0.12.0] - 2026-12-10
 
 ### Added

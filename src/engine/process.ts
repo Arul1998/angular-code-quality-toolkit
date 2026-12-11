@@ -19,6 +19,8 @@ export interface SpawnOptions {
   signal?: AbortSignal;
   /** Called with every chunk of stdout and stderr, as it arrives. */
   onOutput?: (chunk: string) => void;
+  /** Extra environment variables for the command (added to the current environment). */
+  env?: Readonly<Record<string, string>>;
 }
 
 /** Run a shell command in `cwd`, streaming its output. Never rejects. */
@@ -32,7 +34,8 @@ export function spawnCommand(command: string, cwd: string, options: SpawnOptions
     // shell plus its npx/node grandchildren) on cancel. `detached` has different
     // semantics on Windows, where we use taskkill instead.
     const isWindows = process.platform === 'win32';
-    const child = spawn(command, { cwd, shell: true, detached: !isWindows, windowsHide: true });
+    const env = options.env ? { ...process.env, ...options.env } : undefined;
+    const child = spawn(command, { cwd, shell: true, detached: !isWindows, windowsHide: true, env });
 
     const kill = (): void => {
       canceled = true;

@@ -48,7 +48,7 @@ Click the **shield icon** 🛡️ in the left sidebar. It has two lists.
 
 Every problem the checks found, **grouped by file**. Files with errors come first, and each file's problems are in line order. **Click a problem to open the file at that exact line.**
 
-- **Check changes** (the first button at the top) runs the checks, then shows only the files you've changed in git: edited, staged and new files. Set `changedFilesBase` (for example `origin/main`) to include everything changed on your branch too.
+- **Check changes** (the first button at the top) runs the checks, then shows only the files you've changed in git: edited, staged and new files. Set `changedFilesBase` (for example `origin/main`) to include everything changed on your branch too. When the project's lint setup allows it, ESLint and stylelint lint only the changed files, which is faster on large projects. Project-wide checks such as knip and madge always look at the whole project.
 - The button next to it switches between **changed files** and **all files**.
 - The number on the shield icon is how many problems the list shows.
 

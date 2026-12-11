@@ -4,7 +4,8 @@ import { Finding } from '../findingsGroups';
 import { PackageManager } from '../packageManager';
 import { CheckSelection, InstallState, getTool, selectChecks } from '../tools';
 import { BaselineLoad, filterIssues, loadBaselineFile } from './filters';
-import { CliToolKey, buildToolPlan } from './plans';
+import { planToolRun } from './changedPlans';
+import { CliToolKey } from './plans';
 import { detectToolInstall, executePlan, scanAngular } from './runner';
 import { ResolvedSettings, toPlanSettings } from './settings';
 import { readAngularWorkspace, resolvePackageManager } from './workspace';
@@ -49,6 +50,15 @@ export interface ToolReport {
   outsideScope: number;
   /** Why it failed / was skipped, in plain words. */
   message?: string;
+  /**
+   * What it linted: only the changed files (ESLint, templates, stylelint during
+   * a changes check, when the project's setup allows it) or the whole project.
+   */
+  scope?: 'changed-files' | 'project';
+  /** With scope 'changed-files': how many files it linted. */
+  filesChecked?: number;
+  /** During a changes check: why this tool still linted the whole project. */
+  fullScanReason?: string;
   command?: string;
   durationMs: number;
 }
@@ -62,6 +72,11 @@ export interface ChecksOptions {
   project?: string;
   /** Keep only findings in these files (`pathKey`s). */
   changed?: ReadonlySet<string>;
+  /**
+   * A changes check: the changed files (absolute paths). ESLint, the template
+   * lint and stylelint then lint only these where the setup allows it.
+   */
+  changedFiles?: readonly string[];
   caseInsensitive: boolean;
   /**
    * Run only tools found in node_modules. Tools whose install state is unknown
@@ -175,17 +190,27 @@ export async function runChecks(options: ChecksOptions): Promise<ChecksResult> {
       }
       issues = scan.issues;
     } else {
-      const planned = await buildToolPlan(key, {
-        cwd,
-        pm,
-        workspace,
-        project: PROJECT_SCOPED.has(key) ? project : undefined,
-        settings: planSettings,
-        fix: false,
-      });
+      const planned = await planToolRun(
+        key,
+        { cwd, pm, workspace, project: PROJECT_SCOPED.has(key) ? project : undefined, settings: planSettings, fix: false },
+        options.changedFiles
+      );
       if (!planned.ok) {
         report.status = planned.problem === 'eslint-not-set-up' ? 'not-set-up' : 'failed';
         report.message = planned.message;
+        report.durationMs = Date.now() - started;
+        continue;
+      }
+      if (options.changedFiles) {
+        report.scope = planned.scope;
+        if (planned.scope === 'changed-files') {
+          report.filesChecked = planned.files.length;
+        } else if (planned.fullScanReason) {
+          report.fullScanReason = planned.fullScanReason;
+        }
+      }
+      if (planned.scope === 'changed-files' && planned.files.length === 0) {
+        // None of the changed files is one this tool lints.
         report.durationMs = Date.now() - started;
         continue;
       }

@@ -209,6 +209,9 @@ function toolSummary(r: ToolReport): Record<string, unknown> {
     ...(r.hiddenByBaseline ? { hiddenByBaseline: r.hiddenByBaseline } : {}),
     ...(r.outsideScope ? { outsideScope: r.outsideScope } : {}),
     ...(r.message ? { message: r.message } : {}),
+    ...(r.scope ? { scope: r.scope } : {}),
+    ...(r.filesChecked !== undefined ? { filesChecked: r.filesChecked } : {}),
+    ...(r.fullScanReason ? { fullScanReason: r.fullScanReason } : {}),
     durationMs: r.durationMs,
   };
 }
@@ -330,7 +333,7 @@ export function createTools(defaults: ServerDefaults): ToolDefinition[] {
     name: 'check_changes',
     title: 'Check changed files',
     description:
-      'Run the Angular code-quality checks (ESLint, stylelint, knip, built-in Angular checks… whatever the project has) and report the problems in files changed in git: edited, staged and untracked files, plus commits since the base ref when one is set. Returns findings grouped by file with 1-based line/column. Never fixes, installs or edits files itself, but runs the project\'s own lint commands and scripts, which may write files such as caches. "status" tells clean results apart from no changes, missing git, a bad base ref or failed checks.',
+      'Run the Angular code-quality checks (ESLint, stylelint, knip, built-in Angular checks… whatever the project has) and report the problems in files changed in git: edited, staged and untracked files, plus commits since the base ref when one is set. Where the project\'s setup allows it, ESLint, the template lint and stylelint lint only the changed files (each tool\'s "scope" says which); project-wide checks such as knip and madge always look at the whole project. Returns findings grouped by file with 1-based line/column. Never fixes, installs or edits files itself, but runs the project\'s own lint commands and scripts, which may write files such as caches. "status" tells clean results apart from no changes, missing git, a bad base ref or failed checks.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -387,6 +390,7 @@ export function createTools(defaults: ServerDefaults): ToolDefinition[] {
           tools,
           project,
           changed,
+          changedFiles: lookup.changes.files,
           caseInsensitive: CASE_INSENSITIVE,
           requireInstalled: true,
           signal: ctx.signal,

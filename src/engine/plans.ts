@@ -70,6 +70,14 @@ export interface ToolPlan {
   warnings: string[];
   /** ESLint only: check the output for a leftover TSLint setup. */
   detectTslint?: boolean;
+  /** Extra environment variables for the command. */
+  env?: Readonly<Record<string, string>>;
+  /**
+   * Set for a changed-files run: the absolute paths whose findings this run
+   * replaces (every changed file the tool would lint, including deleted ones).
+   * Findings for other files are left as they are. Unset: the whole project.
+   */
+  targetFiles?: string[];
 }
 
 export type PlanProblem = 'no-package-json' | 'bad-package-json' | 'eslint-not-set-up';

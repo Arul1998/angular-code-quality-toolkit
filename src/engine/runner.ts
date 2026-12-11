@@ -62,7 +62,7 @@ export async function executePlan(plan: ToolPlan, cwd: string, options: ExecuteO
     return { kind: 'canceled' };
   }
   options.onStart?.();
-  const result = await spawnCommand(plan.command, cwd, { signal: options.signal, onOutput: options.onOutput });
+  const result = await spawnCommand(plan.command, cwd, { signal: options.signal, onOutput: options.onOutput, env: plan.env });
   return classifyResult(result, plan.parse);
 }
 

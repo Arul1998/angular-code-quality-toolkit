@@ -50,7 +50,8 @@ import {
 import { RunRegistry } from './runRegistry';
 import { FindingsStore, ScanTicket } from './findingsStore';
 import { isToolMissing, spawnCommand } from './engine/process';
-import { CliToolKey, FileFixToolKey, PlanSettings, ToolPlan, buildToolPlan, fileFixPlan } from './engine/plans';
+import { CliToolKey, FileFixToolKey, PlanSettings, ToolPlan, fileFixPlan } from './engine/plans';
+import { FILE_SCOPED_TOOLS, planToolRun } from './engine/changedPlans';
 import { MAX_SOURCE_FILES, detectToolInstall, executePlan, scanAngular } from './engine/runner';
 import {
   readAngularWorkspace as readAngularWorkspaceFromDisk,
@@ -669,7 +670,21 @@ async function loadBaseline(cwd: string): Promise<Baseline | undefined> {
 }
 
 /** Short-lived cache so "Run all checks" asks git once, not once per tool. */
-const changedFilesCache = new Map<string, { at: number; files: Promise<Set<string> | undefined> }>();
+/**
+ * `${folder}|${tool}` whose current findings come from a changed-files run (so
+ * they cover only the files checked since the last whole-project run). Such a
+ * mix isn't recorded as a health snapshot.
+ */
+const changedFilesOnlyFindings = new Set<string>();
+
+interface ChangedFiles {
+  /** `pathKey`s, for filtering findings. */
+  keys: Set<string>;
+  /** The changed files' absolute paths, as git listed them. */
+  paths: string[];
+}
+
+const changedFilesCache = new Map<string, { at: number; files: Promise<ChangedFiles | undefined> }>();
 
 /**
  * Files changed in git (edited, staged, untracked, plus commits since
@@ -678,6 +693,15 @@ const changedFilesCache = new Map<string, { at: number; files: Promise<Set<strin
  * lookup itself is shared with the MCP server (engine/git.ts).
  */
 function getChangedFiles(cwd: string): Promise<Set<string> | undefined> {
+  return lookupChanged(cwd).then((changed) => changed?.keys);
+}
+
+/** The changed files' absolute paths (see getChangedFiles). */
+function getChangedPaths(cwd: string): Promise<string[] | undefined> {
+  return lookupChanged(cwd).then((changed) => changed?.paths);
+}
+
+function lookupChanged(cwd: string): Promise<ChangedFiles | undefined> {
   const cached = changedFilesCache.get(cwd);
   if (cached && Date.now() - cached.at < 3000) {
     return cached.files;
@@ -692,7 +716,10 @@ function getChangedFiles(cwd: string): Promise<Set<string> | undefined> {
     if (lookup.changes.badBase) {
       logOnce(`bad-base|${cwd}|${base}`, `Couldn't diff against "${base}" (angularCodeQuality.changedFilesBase) — is it a valid git ref?`);
     }
-    return new Set(lookup.changes.files.map((file) => pathKey(file, CASE_INSENSITIVE_PATHS)));
+    return {
+      keys: new Set(lookup.changes.files.map((file) => pathKey(file, CASE_INSENSITIVE_PATHS))),
+      paths: lookup.changes.files,
+    };
   })();
   changedFilesCache.set(cwd, { at: Date.now(), files });
   return files;
@@ -723,14 +750,21 @@ async function publishIssues(
   folder: vscode.WorkspaceFolder,
   ticket: ScanTicket,
   issues: ParsedIssue[],
-  presentation: { label: string; noun: string; quiet: boolean }
+  presentation: { label: string; noun: string; quiet: boolean },
+  targetFiles?: readonly string[]
 ): Promise<number | 'superseded' | 'canceled'> {
   const cwd = folder.uri.fsPath;
   const toolKey = ticket.tool;
   const filtered = await filterIssues(folder, toolKey, issues);
-  const committed = store.commit(ticket, filtered.kept);
+  // A changed-files run replaces only those files' findings.
+  const committed = targetFiles ? store.commitFiles(ticket, targetFiles, filtered.kept) : store.commit(ticket, filtered.kept);
   if (committed !== 'committed') {
     return committed;
+  }
+  if (targetFiles) {
+    changedFilesOnlyFindings.add(`${cwd}|${toolKey}`);
+  } else {
+    changedFilesOnlyFindings.delete(`${cwd}|${toolKey}`);
   }
   baselineHidden.set(`${cwd}|${toolKey}`, filtered.baselineHidden);
   notifiedFailure.delete(toolKey);
@@ -765,6 +799,11 @@ interface RunContext {
    */
   quiet?: boolean;
   token?: vscode.CancellationToken;
+  /**
+   * "Check changes": the changed files (absolute paths). ESLint, the template
+   * lint and stylelint then lint only these when the project's setup allows it.
+   */
+  changed?: readonly string[];
 }
 
 /** Bridge a vscode cancellation token to the engine's AbortSignal. */
@@ -910,7 +949,13 @@ async function runTool(ctx: RunContext, plan: ToolPlan): Promise<number> {
       return RUN_FAILED;
     }
 
-    const published = await publishIssues(folder, run.ticket, outcome.issues, { label, noun: plan.noun, quiet });
+    const published = await publishIssues(
+      folder,
+      run.ticket,
+      outcome.issues,
+      { label, noun: plan.noun, quiet },
+      plan.targetFiles
+    );
     if (published === 'superseded') {
       return superseded();
     }
@@ -918,6 +963,30 @@ async function runTool(ctx: RunContext, plan: ToolPlan): Promise<number> {
       return run.handle.isCurrent() ? canceled() : superseded();
     }
     return published;
+  } finally {
+    run.dispose();
+    updateSummaryStatusBar();
+  }
+}
+
+/**
+ * A changed-files run with nothing to lint: record "no findings" for its
+ * target files (deleted files lose theirs) and mark the tool done.
+ */
+async function publishNothing(ctx: RunContext, plan: ToolPlan): Promise<number> {
+  const run = beginRun(ctx.folder.uri.fsPath, plan.toolKey, ctx.token);
+  try {
+    const published = await publishIssues(
+      ctx.folder,
+      run.ticket,
+      [],
+      { label: plan.label, noun: plan.noun, quiet: ctx.quiet ?? false },
+      plan.targetFiles ?? []
+    );
+    if (published === 'superseded') {
+      return RUN_SUPERSEDED;
+    }
+    return published === 'canceled' ? RUN_FAILED : published;
   } finally {
     run.dispose();
     updateSummaryStatusBar();
@@ -953,7 +1022,7 @@ async function runCliTool(key: CliToolKey, ctx: RunContext, fix = false): Promis
   const project = PROJECT_SCOPED.has(key) ? await getActiveProject(cwd) : undefined;
   const output = getOutputChannel(getConfig().revealOutput);
 
-  const planned = await buildToolPlan(key, { cwd, pm, workspace, project, settings: planSettings(), fix });
+  const planned = await planToolRun(key, { cwd, pm, workspace, project, settings: planSettings(), fix }, ctx.changed);
   if (!planned.ok) {
     output.appendLine(`\n${planned.message}`);
     if (planned.problem !== 'eslint-not-set-up') {
@@ -974,6 +1043,19 @@ async function runCliTool(key: CliToolKey, ctx: RunContext, fix = false): Promis
   }
 
   const { plan } = planned;
+  if (planned.scope === 'changed-files') {
+    if (planned.files.length === 0) {
+      // None of the changed files is one this tool lints: nothing to run, and
+      // deleted ones (if any) have no findings any more.
+      output.appendLine(`\n[Angular Code Quality] ${plan.label}: none of the changed files is one it lints.`);
+      return publishNothing(ctx, plan);
+    }
+    output.appendLine(
+      `\n[Angular Code Quality] ${plan.label}: linting the ${planned.files.length} changed file${planned.files.length === 1 ? '' : 's'} it covers.`
+    );
+  } else if (planned.fullScanReason) {
+    output.appendLine(`\n[Angular Code Quality] ${plan.label}: linting the whole project, because ${planned.fullScanReason}.`);
+  }
   for (const note of plan.notes) {
     output.appendLine(`\n${note}`);
   }
@@ -1308,7 +1390,8 @@ interface ChecksRun {
 async function runSelectedChecks(
   folder: vscode.WorkspaceFolder,
   progress: vscode.Progress<{ message?: string }>,
-  userToken: vscode.CancellationToken
+  userToken: vscode.CancellationToken,
+  changed?: readonly string[]
 ): Promise<ChecksRun> {
   const cwd = folder.uri.fsPath;
   const selection = checkSelectionFor(cwd);
@@ -1321,13 +1404,21 @@ async function runSelectedChecks(
     // Start from a clean slate so results from a previous run — including tools
     // that fail to launch this time and therefore never re-populate their own
     // collection — cannot linger in the Problems panel.
-    clearFolderDiagnostics(cwd, selection.run);
+    // A changes check may lint only the changed files with ESLint, the template
+    // lint and stylelint; those keep the other files' findings, so only the
+    // changed files start clean for them.
+    const partial = changed ? selection.run.filter((k) => FILE_SCOPED_TOOLS.has(k)) : [];
+    clearFolderDiagnostics(cwd, selection.run.filter((k) => !partial.includes(k)));
+    if (changed && partial.length > 0) {
+      const keys = new Set(changed.map((f) => pathKey(f, CASE_INSENSITIVE_PATHS)));
+      store.removeWhere(partial, (issue) => keys.has(pathKey(issue.file, CASE_INSENSITIVE_PATHS)));
+    }
     for (const key of selection.run) {
       if (cts.token.isCancellationRequested) {
         break;
       }
       progress.report({ message: getTool(key).label });
-      counts.set(key, await TOOL_RUNNERS[key]({ folder, quiet: true, token: cts.token }));
+      counts.set(key, await TOOL_RUNNERS[key]({ folder, quiet: true, token: cts.token, changed }));
     }
     const superseded = !handle.isCurrent();
     return { selection, counts, completed: !cts.token.isCancellationRequested, superseded };
@@ -1693,6 +1784,9 @@ function healthHistory(cwd: string): HealthSnapshot[] {
 /** Remember this run's totals (after a completed "Run all checks") for the trend. */
 async function recordHealthSnapshot(folder: vscode.WorkspaceFolder): Promise<void> {
   const cwd = folder.uri.fsPath;
+  if (TOOL_KEYS.some((key) => changedFilesOnlyFindings.has(`${cwd}|${key}`))) {
+    return; // Some findings cover only changed files: not a whole-project snapshot.
+  }
   const snapshot = snapshotFindings(gatherReportFindings(cwd), new Date().toISOString(), toolLabelForSource);
   await extensionContext?.workspaceState.update(HEALTH_HISTORY_PREFIX + cwd, appendHistory(healthHistory(cwd), snapshot));
 }
@@ -1873,6 +1967,7 @@ async function checkChanges(): Promise<void> {
   const cwd = folder.uri.fsPath;
   changedFilesCache.delete(cwd);
   const changed = await getChangedFiles(cwd);
+  const changedPaths = await getChangedPaths(cwd);
   if (!changed) {
     const choice = await vscode.window.showWarningMessage(
       `Angular Code Quality: ${folder.name} isn't a git repository, so there are no changes to check.`,
@@ -1900,7 +1995,7 @@ async function checkChanges(): Promise<void> {
   await vscode.window.withProgress(
     { location: vscode.ProgressLocation.Notification, title: 'Angular Code Quality: checking changes…', cancellable: true },
     async (progress, token) => {
-      const run = await runSelectedChecks(folder, progress, token);
+      const run = await runSelectedChecks(folder, progress, token, changedPaths);
       if (run.superseded) {
         return;
       }

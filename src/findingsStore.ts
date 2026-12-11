@@ -101,13 +101,22 @@ export class FindingsStore {
 
   /** Replace one file's findings (a partial update), if the ticket is still current. */
   commitFile(ticket: ScanTicket, file: string, issues: readonly ParsedIssue[]): CommitResult {
+    return this.commitFiles(ticket, [file], issues);
+  }
+
+  /**
+   * Replace the findings of `files` (a partial update, e.g. a lint of just the
+   * changed files), if the ticket is still current. Other files keep theirs.
+   */
+  commitFiles(ticket: ScanTicket, files: readonly string[], issues: readonly ParsedIssue[]): CommitResult {
     const status = this.status(ticket);
     if (status !== 'current') {
       return status;
     }
-    const target = this.key(file);
+    this.canceled.delete(this.ticketKey(ticket));
+    const targets = new Set(files.map((f) => this.key(f)));
     const map = this.toolMap(ticket.folder);
-    const rest = (map.get(ticket.tool) ?? []).filter((i) => this.key(i.file) !== target);
+    const rest = (map.get(ticket.tool) ?? []).filter((i) => !targets.has(this.key(i.file)));
     map.set(ticket.tool, [...rest, ...issues]);
     this.emit(ticket.folder, [ticket.tool]);
     return 'committed';

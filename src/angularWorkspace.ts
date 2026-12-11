@@ -17,6 +17,17 @@ export interface AngularProject {
   tsConfig?: string;
   /** Whether the project declares a lint target. */
   hasLintTarget: boolean;
+  /** The lint target, when there is one: what `ng lint` runs for this project. */
+  lintTarget?: LintTarget;
+}
+
+export interface LintTarget {
+  /** Builder or executor, e.g. "@angular-eslint/builder:lint". */
+  builder?: string;
+  /** The target's default options (lintFilePatterns, eslintConfig…). */
+  options: Record<string, unknown>;
+  /** A configuration `ng lint` applies by default, if declared. */
+  defaultConfiguration?: string;
 }
 
 export interface AngularWorkspace {
@@ -33,6 +44,7 @@ interface RawTarget {
     tsConfig?: string;
     [key: string]: unknown;
   };
+  defaultConfiguration?: string;
 }
 
 interface RawProject {
@@ -46,6 +58,17 @@ interface RawProject {
 interface RawAngularJson {
   projects?: Record<string, RawProject>;
   defaultProject?: string;
+}
+
+function parseLintTarget(target: RawTarget): LintTarget {
+  const lint: LintTarget = {
+    builder: target.builder ?? target.executor,
+    options: target.options && typeof target.options === 'object' ? { ...target.options } : {},
+  };
+  if (typeof target.defaultConfiguration === 'string') {
+    lint.defaultConfiguration = target.defaultConfiguration;
+  }
+  return lint;
 }
 
 function pickBuildTarget(targets: Record<string, RawTarget>): RawTarget | undefined {
@@ -100,6 +123,7 @@ export function parseAngularJson(content: string): AngularWorkspace | null {
       sourceRoot: typeof proj.sourceRoot === 'string' ? proj.sourceRoot : undefined,
       tsConfig: typeof build?.options?.tsConfig === 'string' ? build.options.tsConfig : undefined,
       hasLintTarget: Boolean(targets.lint),
+      ...(targets.lint ? { lintTarget: parseLintTarget(targets.lint) } : {}),
     });
   }
 
