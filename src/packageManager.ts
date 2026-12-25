@@ -4,9 +4,18 @@
  * lockfiles and passes their presence in.
  */
 
-export type PackageManager = 'npm' | 'yarn' | 'pnpm' | 'bun';
+/** `yarn` is Yarn 2+; `yarn-classic` is Yarn 1, which runs installed tools differently (see `binRunner`). */
+export type PackageManager = 'npm' | 'yarn' | 'yarn-classic' | 'pnpm' | 'bun';
 
-export const PACKAGE_MANAGERS: readonly PackageManager[] = ['npm', 'yarn', 'pnpm', 'bun'];
+/** What the `packageManager` setting accepts; Yarn 1 is told apart from its lockfile. */
+export type ConfigurablePackageManager = Exclude<PackageManager, 'yarn-classic'>;
+
+/** Whether a yarn.lock was written by Yarn 1 (Yarn 2+ lockfiles are YAML with a `__metadata` entry). */
+export function isYarnClassicLockfile(text: string): boolean {
+  return /^# yarn lockfile v1\s*$/m.test(text.slice(0, 1000));
+}
+
+export const PACKAGE_MANAGERS: readonly ConfigurablePackageManager[] = ['npm', 'yarn', 'pnpm', 'bun'];
 
 /** Which lockfiles are present in the workspace root. */
 export interface LockfilePresence {
@@ -25,7 +34,7 @@ export interface LockfilePresence {
  * misconfigured repo), the more specific managers win over npm. Defaults to npm
  * when nothing distinctive is found.
  */
-export function detectPackageManager(locks: LockfilePresence): PackageManager {
+export function detectPackageManager(locks: LockfilePresence): ConfigurablePackageManager {
   if (locks.pnpm) {
     return 'pnpm';
   }
@@ -44,8 +53,9 @@ export function detectPackageManager(locks: LockfilePresence): PackageManager {
  * copy. If the tool is not installed the command fails cleanly, which the
  * extension surfaces as a "tool not installed" error with an install hint.
  *
- * Note: `yarn exec` requires Yarn 2+ (Berry). On the EOL Yarn 1 (classic), set
- * `angularCodeQuality.packageManager` to `npm` to use `npx` instead.
+ * Yarn 1's `yarn exec` can't find project binaries on Windows ("Couldn't find
+ * the binary eslint"), and `yarn run eslint` would prefer a package script named
+ * `eslint`. Its node_modules layout is the one `npx` reads, so that is used.
  */
 export function binRunner(pm: PackageManager): string {
   switch (pm) {
@@ -66,6 +76,7 @@ export function scriptRunner(pm: PackageManager): string {
     case 'pnpm':
       return 'pnpm run';
     case 'yarn':
+    case 'yarn-classic':
       return 'yarn run';
     case 'bun':
       return 'bun run';
@@ -90,6 +101,7 @@ export function addDevCommand(pm: PackageManager, packages: string): string {
     case 'pnpm':
       return `pnpm add --save-dev ${packages}`;
     case 'yarn':
+    case 'yarn-classic':
       return `yarn add --dev ${packages}`;
     case 'bun':
       return `bun add --dev ${packages}`;

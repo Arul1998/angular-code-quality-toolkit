@@ -1,6 +1,6 @@
 import * as path from 'path';
 import { ParseError, parse as parseJsonc } from 'jsonc-parser';
-import { PackageManager } from '../packageManager';
+import { ConfigurablePackageManager } from '../packageManager';
 import { PlanSettings } from './plans';
 import { readText } from './workspace';
 
@@ -11,7 +11,7 @@ import { readText } from './workspace';
  * aren't visible here, which callers report. No vscode import.
  */
 
-export type PackageManagerSetting = 'auto' | PackageManager;
+export type PackageManagerSetting = 'auto' | ConfigurablePackageManager;
 
 export interface CheckSettings {
   checks: string[];

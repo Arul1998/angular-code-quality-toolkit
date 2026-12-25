@@ -9,7 +9,7 @@ import {
   DIAGNOSTIC_SOURCES,
   formatProblemSummary,
 } from './diagnostics';
-import { PackageManager, binRunner, addDevCommand } from './packageManager';
+import { ConfigurablePackageManager, PackageManager, binRunner, addDevCommand } from './packageManager';
 import { AngularProject, defaultProject } from './angularWorkspace';
 import { toolsForSavedFile } from './runOnSave';
 import {
@@ -137,7 +137,7 @@ function isConfigExplicitlySet(section: string): boolean {
   );
 }
 
-type PackageManagerSetting = 'auto' | PackageManager;
+type PackageManagerSetting = 'auto' | ConfigurablePackageManager;
 
 interface ToolkitConfig {
   tsconfigPath: string;

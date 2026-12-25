@@ -32,6 +32,7 @@ test('binRunner maps to the local-binary runner per manager', () => {
   assert.equal(binRunner('npm'), 'npx --yes');
   assert.equal(binRunner('pnpm'), 'pnpm exec');
   assert.equal(binRunner('yarn'), 'yarn exec');
+  assert.equal(binRunner('yarn-classic'), 'npx --yes');
   assert.equal(binRunner('bun'), 'bunx');
 });
 
@@ -39,6 +40,7 @@ test('scriptRunner maps to the script runner per manager', () => {
   assert.equal(scriptRunner('npm'), 'npm run');
   assert.equal(scriptRunner('pnpm'), 'pnpm run');
   assert.equal(scriptRunner('yarn'), 'yarn run');
+  assert.equal(scriptRunner('yarn-classic'), 'yarn run');
   assert.equal(scriptRunner('bun'), 'bun run');
 });
 
@@ -51,6 +53,7 @@ test('scriptCommand forwards args after --', () => {
 test('addDevCommand builds the right install hint per manager', () => {
   assert.equal(addDevCommand('npm', 'depcheck'), 'npm install --save-dev depcheck');
   assert.equal(addDevCommand('yarn', 'depcheck'), 'yarn add --dev depcheck');
+  assert.equal(addDevCommand('yarn-classic', 'depcheck'), 'yarn add --dev depcheck');
   assert.equal(addDevCommand('pnpm', 'depcheck'), 'pnpm add --save-dev depcheck');
   assert.equal(addDevCommand('bun', 'depcheck'), 'bun add --dev depcheck');
 });

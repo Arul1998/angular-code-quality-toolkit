@@ -4,6 +4,12 @@ All notable changes to the Angular Code Quality Toolkit extension are documented
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-12-25
+
+### Fixed
+
+- **Yarn 1 projects.** Checks run through `yarn exec` failed on Windows with "Couldn't find the binary eslint", because Yarn 1 can't start project tools that way. That affected knip, madge, stylelint, Templates, the single-file quick fix and "Add ESLint to Angular project", and since 0.13.0 also ESLint in Check changes (and the MCP `check_changes` tool). Yarn 1 is now recognized from its `yarn.lock`, and its tools run with `npx`, which uses the copies already in `node_modules`. Package scripts still run with `yarn`, and Yarn 2+ projects run as before. Setting `packageManager` to `npm` as a workaround is no longer needed.
+
 ## [0.13.1] - 2026-12-25
 
 ### Fixed
