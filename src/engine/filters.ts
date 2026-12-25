@@ -2,6 +2,7 @@ import * as path from 'path';
 import { BASELINE_FILE, Baseline, BaselineKey, applyBaseline, parseBaseline } from '../baseline';
 import { filterToChangedFiles } from '../changedFiles';
 import { ParsedIssue, ToolKey } from '../diagnostics';
+import { baselineForTool } from '../templateDuplicates';
 import { readText } from './workspace';
 
 /**
@@ -49,7 +50,7 @@ export function filterIssues(
   const result: FilteredIssues = { kept: [...issues], baselineHidden: 0, outsideChanged: 0 };
   if (options.baseline) {
     const keyOf = (i: ParsedIssue): BaselineKey => ({ tool, file: relPosix(cwd, i.file), message: i.message });
-    const applied = applyBaseline(result.kept, keyOf, options.baseline);
+    const applied = applyBaseline(result.kept, keyOf, baselineForTool(options.baseline, tool));
     result.kept = applied.kept;
     result.baselineHidden = applied.suppressed;
   }

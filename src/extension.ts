@@ -26,6 +26,7 @@ import { BASELINE_FILE, Baseline, BaselineKey, buildBaseline } from './baseline'
 import { pathKey } from './changedFiles';
 import { lookupChangedFiles } from './engine/git';
 import { PROJECT_SCOPED } from './engine/checks';
+import { templateSibling } from './templateDuplicates';
 import { FilteredIssues, filterIssues as filterIssuesWith, loadBaselineFile, relPosix } from './engine/filters';
 import {
   HealthReportData,
@@ -1491,10 +1492,12 @@ async function runAllChecks(opts: RunAllOptions = {}): Promise<void> {
       const toastParts: string[] = [];
       for (const key of run.selection.run) {
         const label = getTool(key).label;
-        const count = run.counts.get(key);
-        if (count === undefined) {
+        const result = run.counts.get(key);
+        if (result === undefined) {
           continue;
         }
+        // Count what's shown: a problem two tools reported counts once.
+        const count = result < 0 ? result : store.count(key, folder.uri.fsPath).count;
         if (count === RUN_SUPERSEDED) {
           outputLines.push(`${label}: re-run separately (see its own result)`);
         } else if (count < 0) {
@@ -1664,7 +1667,8 @@ function clearAllDiagnostics(): void {
 function gatherBaselineFindings(cwd: string): BaselineKey[] {
   const findings: BaselineKey[] = [];
   for (const key of TOOL_KEYS) {
-    for (const issue of store.get(cwd, key)) {
+    // Under every tool that reported it, so the file also works for one tool on its own.
+    for (const issue of store.getReported(cwd, key)) {
       findings.push({ tool: key, file: relPosix(cwd, issue.file), message: issue.message });
     }
   }
@@ -1706,6 +1710,7 @@ async function createBaseline(): Promise<void> {
         );
         return;
       }
+      const shown = TOOL_KEYS.reduce((sum, key) => sum + store.count(key, cwd).count, 0);
       // Everything current is now baselined: hide it.
       clearFolderDiagnostics(cwd, TOOL_KEYS);
       for (const key of TOOL_KEYS) {
@@ -1713,7 +1718,7 @@ async function createBaseline(): Promise<void> {
       }
       updateViewDescription();
       const choice = await vscode.window.showInformationMessage(
-        `Angular Code Quality: baseline saved — ${pluralizeProblems(findings.length)} hidden. From now on only new problems show. ` +
+        `Angular Code Quality: baseline saved — ${pluralizeProblems(shown)} hidden. From now on only new problems show. ` +
           `Commit ${BASELINE_FILE} to share it with your team.`,
         'Open baseline'
       );
@@ -2334,6 +2339,10 @@ async function fixFile(uri: vscode.Uri, key: ToolKey): Promise<void> {
 
   // Results only land if no full scan of this tool started meanwhile (that one is fresher).
   const ticket = store.peekScan(cwd, key);
+  // ESLint and Templates can both list this file's template problems. The fix
+  // reports what's left for the whole file, so it updates both.
+  const sibling = templateSibling(key);
+  const siblingTicket = sibling && store.peekScan(cwd, sibling);
   const name = path.basename(uri.fsPath);
   const result = await vscode.window.withProgress(
     { location: vscode.ProgressLocation.Window, title: `Angular Code Quality: fixing ${name}…` },
@@ -2352,6 +2361,9 @@ async function fixFile(uri: vscode.Uri, key: ToolKey): Promise<void> {
 
   const filtered = await filterIssues(folder, key, issues);
   store.commitFile(ticket, uri.fsPath, filtered.kept);
+  if (siblingTicket && store.getReported(cwd, siblingTicket.tool).some((i) => isSameFile(i.file, uri))) {
+    store.commitFile(siblingTicket, uri.fsPath, (await filterIssues(folder, siblingTicket.tool, issues)).kept);
+  }
   updateSummaryStatusBar();
   vscode.window.setStatusBarMessage(
     `Angular Code Quality: fixed ${name} — ${pluralizeProblems(filtered.kept.length)} left.`,

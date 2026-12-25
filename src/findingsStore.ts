@@ -1,5 +1,6 @@
 import { ParsedIssue, ToolKey } from './diagnostics';
 import { pathKey } from './changedFiles';
+import { withoutTemplateDuplicates } from './templateDuplicates';
 
 /**
  * The single source of truth for current findings, per workspace folder and
@@ -193,7 +194,19 @@ export class FindingsStore {
 
   // --- Queries --------------------------------------------------------------------
 
+  /**
+   * The tool's findings as shown everywhere. A template problem that both
+   * ESLint and Templates reported is listed under Templates only.
+   */
   get(folder: string, tool: ToolKey): readonly ParsedIssue[] {
+    const own = this.getReported(folder, tool);
+    return tool === 'eslint'
+      ? withoutTemplateDuplicates(own, this.getReported(folder, 'angular-template'), this.caseInsensitivePaths)
+      : own;
+  }
+
+  /** Everything the tool itself reported, including problems shown under another tool. */
+  getReported(folder: string, tool: ToolKey): readonly ParsedIssue[] {
     return this.findings.get(folder)?.get(tool) ?? [];
   }
 
@@ -205,9 +218,8 @@ export class FindingsStore {
   count(tool: ToolKey, folder?: string): { count: number; errors: number } {
     let count = 0;
     let errors = 0;
-    const maps = folder ? [this.findings.get(folder)] : [...this.findings.values()];
-    for (const map of maps) {
-      for (const issue of map?.get(tool) ?? []) {
+    for (const f of folder ? [folder] : this.folders()) {
+      for (const issue of this.get(f, tool)) {
         count++;
         if (issue.severity === 'error') {
           errors++;
@@ -232,7 +244,10 @@ export class FindingsStore {
     return map;
   }
 
-  private emit(folder: string, tools: readonly ToolKey[]): void {
+  private emit(folder: string, changed: readonly ToolKey[]): void {
+    // What Templates reports decides which ESLint findings are shown.
+    const tools: readonly ToolKey[] =
+      changed.includes('angular-template') && !changed.includes('eslint') ? [...changed, 'eslint'] : changed;
     for (const listener of [...this.listeners]) {
       listener({ folder, tools });
     }

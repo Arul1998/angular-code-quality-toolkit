@@ -2,6 +2,7 @@ import { AngularProject, defaultProject } from '../angularWorkspace';
 import { ToolKey } from '../diagnostics';
 import { Finding } from '../findingsGroups';
 import { PackageManager } from '../packageManager';
+import { withoutTemplateDuplicates } from '../templateDuplicates';
 import { CheckSelection, InstallState, getTool, selectChecks } from '../tools';
 import { BaselineLoad, filterIssues, loadBaselineFile } from './filters';
 import { planToolRun } from './changedPlans';
@@ -145,7 +146,7 @@ export async function runChecks(options: ChecksOptions): Promise<ChecksResult> {
   const planSettings = toPlanSettings(settings);
 
   const reports: ToolReport[] = [];
-  const findings: Finding[] = [];
+  let findings: Finding[] = [];
   for (const skip of selection.skipped) {
     reports.push({
       tool: skip.key,
@@ -250,6 +251,15 @@ export async function runChecks(options: ChecksOptions): Promise<ChecksResult> {
     for (const issue of filtered.kept) {
       findings.push({ tool: key, issue });
     }
+  }
+
+  // A template problem reported by both ESLint and Templates counts once, as in the sidebar.
+  const issuesOf = (tool: ToolKey) => findings.filter((f) => f.tool === tool).map((f) => f.issue);
+  const eslint = new Set(withoutTemplateDuplicates(issuesOf('eslint'), issuesOf('angular-template'), options.caseInsensitive));
+  findings = findings.filter((f) => f.tool !== 'eslint' || eslint.has(f.issue));
+  const eslintReport = reports.find((r) => r.tool === 'eslint' && r.status === 'ok');
+  if (eslintReport) {
+    eslintReport.findings = eslint.size;
   }
 
   return {

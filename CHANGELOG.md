@@ -4,6 +4,14 @@ All notable changes to the Angular Code Quality Toolkit extension are documented
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-25
+
+### Fixed
+
+- **Template errors are no longer listed twice.** When `ng lint` also covers `.html` files, ESLint and the Templates check reported the same template error. It now appears once, under Templates, in the Findings list, the Problems panel, the counts, the reports and the MCP results. If Templates isn't run, ESLint still shows it.
+- **The single-file quick fix clears template errors right away.** After "Fix all auto-fixable … problems in this file" on a template, ESLint's copy of the error used to stay until the next check.
+- **Baselined template errors stay hidden.** A template error saved in the baseline under ESLint only (for example while Templates couldn't run) no longer comes back as a Templates finding. Existing baseline files work as they are.
+
 ## [0.13.0] - 2026-12-11
 
 ### Fixed
