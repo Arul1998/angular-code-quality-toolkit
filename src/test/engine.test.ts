@@ -101,7 +101,7 @@ test('stylelint prefers a styles script, otherwise scopes globs to the project',
   const scripted = tempProject({ 'package.json': JSON.stringify({ scripts: { 'lint:styles': 'stylelint x' } }) });
   const viaScript = await buildToolPlan('stylelint', ctx(scripted, { pm: 'pnpm' }));
   assert.ok(viaScript.ok);
-  assert.equal(viaScript.plan.command, 'pnpm run lint:styles -- --formatter json');
+  assert.equal(viaScript.plan.command, 'pnpm run lint:styles --formatter json');
 
   const plain = tempProject({ 'package.json': '{}' });
   const project = { name: 'web', root: 'apps/web', sourceRoot: 'apps/web/src', hasLintTarget: false };
@@ -290,7 +290,7 @@ test('Yarn 1: tools run through npx, scripts through yarn, and nothing downloads
     const r = await buildToolPlan(key, c);
     return r.ok ? r.plan.command : '';
   };
-  assert.equal(await command('eslint'), 'yarn run lint -- --format json');
+  assert.equal(await command('eslint'), 'yarn run lint --format json');
   assert.match(await command('knip'), /^npx --yes knip /);
   assert.match(await command('angular-template'), /^npx --yes eslint /);
   // Not `yarn run eslint`: that would run the project's own "eslint" script on everything.

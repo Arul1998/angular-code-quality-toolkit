@@ -4,6 +4,22 @@ All notable changes to the Angular Code Quality Toolkit extension are documented
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-31
+
+### Changed
+
+- **Check changes is faster in more projects.** ESLint now lints just your changed files (instead of the whole project) in these setups too, in the sidebar and in the MCP `check_changes` tool:
+  - Lint targets in `angular.json` that set `eslintConfig`, `quiet`, caching, `maxWarnings` or `format`.
+  - `lint` scripts that are one plain `eslint` command, such as `eslint "src/**/*.{ts,html}"` or `eslint src --ext .ts,.html --cache`. Your script's own options still apply.
+
+  Other setups (chained scripts, Nx, unquoted patterns, options that write files) still get the full scan.
+
+### Fixed
+
+- **ESLint and stylelint with pnpm and Yarn 2+.** When your project has a `lint` or stylelint script, full scans and Fix all passed their options on with an extra `--`. pnpm and Yarn 2+ hand that to the tool, so ESLint failed with "No files matching the pattern "--format" were found". npm, Yarn 1 and bun were not affected.
+- Check changes no longer skips ESLint when `lintFilePatterns` lists a folder (such as `src`) instead of a file pattern.
+- Check changes runs the full scan when a `prelint` script has to run first, or when `ng lint` is used in a project with an `eslint-suppressions.json`, because linting single files could give different results there.
+
 ## [0.13.2] - 2026-12-25
 
 ### Fixed

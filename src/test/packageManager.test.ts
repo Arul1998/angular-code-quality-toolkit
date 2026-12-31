@@ -47,7 +47,10 @@ test('scriptRunner maps to the script runner per manager', () => {
 test('scriptCommand forwards args after --', () => {
   assert.equal(scriptCommand('npm', 'lint'), 'npm run lint');
   assert.equal(scriptCommand('npm', 'lint', '--format json'), 'npm run lint -- --format json');
-  assert.equal(scriptCommand('pnpm', 'lint', '--format json'), 'pnpm run lint -- --format json');
+  assert.equal(scriptCommand('pnpm', 'lint', '--format json'), 'pnpm run lint --format json');
+  assert.equal(scriptCommand('yarn', 'lint', '--format json'), 'yarn run lint --format json');
+  assert.equal(scriptCommand('yarn-classic', 'lint', '--format json'), 'yarn run lint --format json');
+  assert.equal(scriptCommand('bun', 'lint', '--format json'), 'bun run lint --format json');
 });
 
 test('addDevCommand builds the right install hint per manager', () => {

@@ -3,7 +3,8 @@ import * as path from 'path';
 import { AngularProject, styleGlobsForProject, templateGlobsForProject } from '../angularWorkspace';
 import { ParsedIssue, ToolKey, parseEslintOutput, parseStylelintOutput } from '../diagnostics';
 import { compileGlobs } from '../globMatch';
-import { eslintConfigMode, eslintEnvFor, installedVersion } from './eslintConfig';
+import { FLAT_CONFIGS, eslintConfigMode, eslintEnvFor, installedVersion } from './eslintConfig';
+import { parseEslintScript } from './lintScript';
 import { binRunner } from '../packageManager';
 import { CliToolKey, PlanContext, PlanProblem, ToolPlan, buildToolPlan, shellArg } from './plans';
 import { readText } from './workspace';
@@ -12,7 +13,7 @@ import { readText } from './workspace';
  * "Check changes" without linting the whole project: for ESLint, the template
  * lint and stylelint, a command that lints only the changed files the full run
  * would have linted, with the same configuration. When that can't be done
- * reliably (a custom lint script, a lint target with extra options, globs this
+ * reliably (a custom lint script, a lint target with options this doesn't know, globs this
  * can't match exactly, too many files…) the result says why, and the caller
  * runs the usual full scan and filters it. Project-wide tools (knip, madge,
  * ts-prune, depcheck, the Angular checks) always run in full: whether a file
@@ -25,7 +26,6 @@ export const FILE_SCOPED_TOOLS: ReadonlySet<ToolKey> = new Set<ToolKey>(['eslint
 /** More files than this, or a longer command, and the full scan is used instead. */
 export const MAX_CHANGED_FILES = 150;
 const MAX_COMMAND_LENGTH = 7000;
-
 
 export type ChangedPlanResult =
   /** `files` is what gets linted; when empty there is nothing to run (no changed file is linted by this tool). */
@@ -41,7 +41,6 @@ function isIgnoredFileWarning(issue: ParsedIssue): boolean {
   return /^File ignored (because|by default)/.test(issue.message);
 }
 
-/** Version of a package installed in `cwd` or a parent folder's node_modules. */
 interface ChangedSplit {
   /** Changed files the tool would lint (absolute; deleted ones included, to clear their findings). */
   target: string[];
@@ -100,32 +99,81 @@ async function readPackageJson(cwd: string): Promise<{ scripts: Record<string, s
   }
 }
 
-/** The projects a full ESLint run lints, mirroring planEslint. A string is the reason to fall back. */
-function eslintTargets(ctx: PlanContext, scripts: Record<string, string>): AngularProject[] | string {
-  const { workspace, project } = ctx;
+/** What a full ESLint run lints, and the options that shape its findings. */
+interface EslintScope {
+  /** Files, folders and globs, relative to the project folder. */
+  patterns: string[];
+  /** Options to pass on to the changed-files command. */
+  flags: string[];
+  /** Extra environment, matching how the full run starts ESLint. */
+  env?: Record<string, string>;
+  flat: boolean;
+  /** `--ext`, which limits what a folder means in the legacy .eslintrc mode. */
+  ext?: string[];
+}
+
+/** The full run's scope, mirroring planEslint. A string is the reason to fall back. */
+function eslintScope(ctx: PlanContext, pkg: { scripts: Record<string, string>; eslintConfig: boolean }): EslintScope | string {
+  const { cwd, workspace, project } = ctx;
   if (workspace && workspace.projects.length > 1 && project?.hasLintTarget) {
-    return [project];
+    return targetsScope(cwd, [project], pkg.eslintConfig);
   }
   const withLint = workspace?.projects.filter((p) => p.hasLintTarget) ?? [];
-  const script = scripts.lint;
+  const script = pkg.scripts.lint;
   if (script !== undefined) {
+    if (pkg.scripts.prelint !== undefined) {
+      return 'your "prelint" script has to run first';
+    }
     const m = /^\s*(?:npx\s+)?ng\s+lint(?:\s+([A-Za-z0-9@._/-]+))?\s*$/.exec(script);
     if (!m) {
-      return 'your "lint" script runs a custom command';
+      return scriptScope(cwd, script);
     }
     if (m[1]) {
       const named = workspace?.projects.find((p) => p.name === m[1]);
-      return named?.hasLintTarget ? [named] : `the "lint" script lints "${m[1]}", which has no lint target`;
+      return named?.hasLintTarget
+        ? targetsScope(cwd, [named], pkg.eslintConfig)
+        : `the "lint" script lints "${m[1]}", which has no lint target`;
     }
   }
   if (withLint.length === 0) {
     return 'there is no lint target in angular.json';
   }
-  return withLint;
+  return targetsScope(cwd, withLint, pkg.eslintConfig);
 }
 
-/** Lint patterns of a target that is a plain @angular-eslint lint, or the reason it isn't. */
-function lintPatterns(project: AngularProject): string[] | string {
+/** A "lint" script that calls ESLint directly. */
+function scriptScope(cwd: string, script: string): EslintScope | string {
+  const parsed = parseEslintScript(script);
+  if (!parsed.ok) {
+    return parsed.reason;
+  }
+  if (process.env.ESLINT_USE_FLAT_CONFIG !== undefined) {
+    return 'ESLINT_USE_FLAT_CONFIG is set';
+  }
+  const version = Number(/^\d+/.exec(installedVersion(cwd, 'eslint') ?? '')?.[0]);
+  if (!version) {
+    return "ESLint's version couldn't be read from node_modules";
+  }
+  const flat = version >= 9;
+  if (!flat && FLAT_CONFIGS.some((name) => fs.existsSync(path.join(cwd, name)))) {
+    return `your "lint" script uses ESLint ${version} with eslint.config.*`;
+  }
+  const { patterns, flags, ext, legacyOnly } = parsed.script;
+  if (flat && legacyOnly) {
+    return 'your "lint" script uses options that need the .eslintrc format';
+  }
+  if (patterns.length === 0 && !flat) {
+    return 'your "lint" script lists no files';
+  }
+  // ESLint 9+ lints the current folder when no files are given.
+  return { patterns: patterns.length ? patterns : ['.'], flags, flat, ...(ext ? { ext } : {}) };
+}
+
+/** Lint-target options that can't change which problems are found: caching, output and the exit code. */
+const HARMLESS_OPTIONS = new Set(['lintFilePatterns', 'cache', 'cacheLocation', 'cacheStrategy', 'force', 'format', 'maxWarnings', 'silent', 'stats', 'concurrency']);
+
+/** Patterns and flags of a target that is an @angular-eslint lint, or the reason it can't be reproduced. */
+function targetOptions(project: AngularProject): { patterns: string[]; flags: string[] } | string {
   const target = project.lintTarget;
   if (!target || target.builder !== '@angular-eslint/builder:lint') {
     return `"${project.name}" lints with ${target?.builder ?? 'an unknown builder'}`;
@@ -133,15 +181,88 @@ function lintPatterns(project: AngularProject): string[] | string {
   if (target.defaultConfiguration) {
     return `"${project.name}"'s lint target has a default configuration`;
   }
-  const extra = Object.keys(target.options).filter((k) => k !== 'lintFilePatterns');
-  if (extra.length > 0) {
-    return `"${project.name}"'s lint target sets ${extra.join(', ')}`;
+  const flags: string[] = [];
+  const unknown: string[] = [];
+  for (const [name, value] of Object.entries(target.options)) {
+    const unset = value === undefined || value === null || value === false || value === '' || (Array.isArray(value) && value.length === 0);
+    if (HARMLESS_OPTIONS.has(name) || unset) {
+      continue;
+    }
+    if (name === 'eslintConfig' && typeof value === 'string') {
+      flags.push('--config', shellArg(value));
+    } else if (name === 'quiet' && value === true) {
+      flags.push('--quiet');
+    } else {
+      unknown.push(name);
+    }
+  }
+  if (unknown.length > 0) {
+    return `"${project.name}"'s lint target sets ${unknown.join(', ')}`;
   }
   const patterns = target.options.lintFilePatterns;
   if (!Array.isArray(patterns) || patterns.length === 0 || !patterns.every((p) => typeof p === 'string')) {
     return `"${project.name}"'s lint target has no lintFilePatterns`;
   }
-  return patterns as string[];
+  return { patterns: patterns as string[], flags };
+}
+
+/** `ng lint` over one or more projects. */
+function targetsScope(cwd: string, projects: readonly AngularProject[], packageJsonConfig: boolean): EslintScope | string {
+  const patterns: string[] = [];
+  let flags: string[] | undefined;
+  for (const project of projects) {
+    const options = targetOptions(project);
+    if (typeof options === 'string') {
+      return options;
+    }
+    if (flags && flags.join(' ') !== options.flags.join(' ')) {
+      return 'the projects use different lint options';
+    }
+    flags = options.flags;
+    patterns.push(...options.patterns);
+  }
+  // The eslint command applies this file by itself; `ng lint` doesn't.
+  if (fs.existsSync(path.join(cwd, 'eslint-suppressions.json'))) {
+    return 'ng lint and eslint treat eslint-suppressions.json differently';
+  }
+  const mode = eslintConfigMode(cwd, installedVersion(cwd, 'eslint'), packageJsonConfig);
+  if (!mode.ok) {
+    return mode.reason;
+  }
+  return { patterns, flags: flags ?? [], flat: mode.flat, ...(mode.env ? { env: mode.env } : {}) };
+}
+
+/**
+ * Turn plain folders into globs. A flat config lints every file under a folder
+ * that has a matching config, and skips others also when listed one by one, so
+ * `src` is `src/**`. With .eslintrc, `--ext` decides. A string: can't be told.
+ */
+function expandFolders(cwd: string, scope: EslintScope): string[] | string {
+  const out: string[] = [];
+  for (const pattern of scope.patterns) {
+    if (/[*?{}[\]()!]/.test(pattern)) {
+      out.push(pattern);
+      continue;
+    }
+    const rel = path.posix.normalize(pattern.replace(/\\/g, '/')).replace(/\/$/, '');
+    let folder: boolean;
+    try {
+      folder = fs.statSync(path.join(cwd, rel)).isDirectory();
+    } catch {
+      return `"${pattern}" in the lint patterns doesn't exist`;
+    }
+    const prefix = rel === '.' ? '' : `${rel}/`;
+    if (!folder) {
+      out.push(rel);
+    } else if (scope.flat) {
+      out.push(`${prefix}**`);
+    } else if (scope.ext) {
+      out.push(...scope.ext.map((ext) => `${prefix}**/*.${ext}`));
+    } else {
+      return `which files in "${pattern}" are linted depends on the .eslintrc`;
+    }
+  }
+  return out;
 }
 
 async function changedEslintPlan(ctx: PlanContext, changed: readonly string[]): Promise<ChangedPlanResult> {
@@ -150,28 +271,20 @@ async function changedEslintPlan(ctx: PlanContext, changed: readonly string[]): 
   if (!pkg) {
     return fallback('package.json is missing or unreadable');
   }
-  const targets = eslintTargets(ctx, pkg.scripts);
-  if (typeof targets === 'string') {
-    return fallback(targets);
+  const scope = eslintScope(ctx, pkg);
+  if (typeof scope === 'string') {
+    return fallback(scope);
   }
-  const patterns: string[] = [];
-  for (const project of targets) {
-    const p = lintPatterns(project);
-    if (typeof p === 'string') {
-      return fallback(p);
-    }
-    patterns.push(...p);
-  }
-  const mode = eslintConfigMode(cwd, installedVersion(cwd, 'eslint'), pkg.eslintConfig);
-  if (!mode.ok) {
-    return fallback(mode.reason);
+  const patterns = expandFolders(cwd, scope);
+  if (typeof patterns === 'string') {
+    return fallback(patterns);
   }
   const split = splitChanged(cwd, changed, patterns);
   if (!split) {
-    return fallback("the lint target's file patterns use syntax this can't match exactly");
+    return fallback("the lint file patterns use syntax this can't match exactly");
   }
   const command = split.existing.length
-    ? `${binRunner(pm)} eslint ${fileArgs(cwd, split.existing)} --format json`
+    ? `${binRunner(pm)} eslint ${[fileArgs(cwd, split.existing), ...scope.flags].join(' ')} --format json`
     : '';
   const tooLong = tooMany(command, split.existing);
   if (tooLong) {
@@ -191,7 +304,7 @@ async function changedEslintPlan(ctx: PlanContext, changed: readonly string[]): 
       notes: [],
       warnings: [],
       detectTslint: true,
-      ...(mode.env ? { env: mode.env } : {}),
+      ...(scope.env ? { env: scope.env } : {}),
       targetFiles: split.target,
     },
   };

@@ -7,6 +7,7 @@ import { parseAngularJson } from '../angularWorkspace';
 import { MAX_CHANGED_FILES, buildChangedFilesPlan, planToolRun } from '../engine/changedPlans';
 import { eslintConfigMode } from '../engine/eslintConfig';
 import { runChecks } from '../engine/checks';
+import { parseEslintScript } from '../engine/lintScript';
 import { PlanContext, PlanSettings, buildToolPlan, fileFixPlan } from '../engine/plans';
 import { spawnCommand } from '../engine/process';
 import { readWorkspaceSettings } from '../engine/settings';
@@ -141,7 +142,11 @@ test('ESLint: flat config, and the config/version pairs that work', () => {
 test('ESLint: falls back to the whole project when a file list would not be reliable', async () => {
   const cases: [string, Record<string, string>, RegExp][] = [
     ['custom lint script', { 'package.json': JSON.stringify({ scripts: { lint: 'ng lint && eslint scripts' } }) }, /custom command/],
-    ['extra builder options', { 'angular.json': angularJson({ ...LINT_TARGET, options: { ...LINT_TARGET.options, eslintConfig: 'x.json' } }) }, /sets eslintConfig/],
+    ['extra builder options', { 'angular.json': angularJson({ ...LINT_TARGET, options: { ...LINT_TARGET.options, rulesdir: ['rules'] } }) }, /sets rulesdir/],
+    ['fix by default', { 'angular.json': angularJson({ ...LINT_TARGET, options: { ...LINT_TARGET.options, fix: true } }) }, /sets fix/],
+    ['folder with .eslintrc', { 'angular.json': angularJson({ ...LINT_TARGET, options: { lintFilePatterns: ['src'] } }) }, /depends on the \.eslintrc/],
+    ['prelint script', { 'package.json': JSON.stringify({ scripts: { prelint: 'npm run build:rules', lint: 'ng lint' } }) }, /prelint/],
+    ['suppressions file', { 'eslint-suppressions.json': '{}' }, /eslint-suppressions/],
     ['other builder', { 'angular.json': angularJson({ builder: '@nx/eslint:lint', options: { lintFilePatterns: ['src/**/*.ts'] } }) }, /lints with @nx\/eslint:lint/],
     ['default configuration', { 'angular.json': angularJson({ ...LINT_TARGET, defaultConfiguration: 'ci' }) }, /default configuration/],
     ['negated pattern', { 'angular.json': angularJson({ ...LINT_TARGET, options: { lintFilePatterns: ['src/**/*.ts', '!src/**/*.spec.ts'] } }) }, /syntax/],
@@ -185,6 +190,82 @@ test('ESLint: "ng lint <project>" scripts and multi-project workspaces use that 
   r = await planToolRun('eslint', { ...ctx(cwd), project: undefined }, changed(cwd));
   assert.ok(r.ok && r.scope === 'changed-files');
   assert.deepEqual(r.files, changed(cwd));
+});
+
+const FLAT = { '.eslintrc.json': '', 'eslint.config.js': '' };
+
+function lintTarget(options: Record<string, unknown>): Record<string, string> {
+  return { 'angular.json': angularJson({ builder: LINT_TARGET.builder, options: { ...LINT_TARGET.options, ...options } }) };
+}
+
+test('ESLint: lint targets with their own config file, caching or output options', async () => {
+  const cwd = angularEslintProject({
+    ...FLAT,
+    ...lintTarget({ eslintConfig: 'projects/my app/eslint.config.js', cache: true, cacheLocation: '.cache', quiet: true, maxWarnings: 0, format: 'stylish', fix: false }),
+  });
+  const r = await planToolRun('eslint', ctx(cwd), abs(cwd, 'src/app/a.ts', 'README.md'));
+  assert.ok(r.ok && r.scope === 'changed-files');
+  assert.equal(r.plan.command, 'npx --yes eslint "src/app/a.ts" --config "projects/my app/eslint.config.js" --quiet --format json');
+});
+
+test('ESLint: projects with different configs are not linted together', async () => {
+  const target = (dir: string) => ({ builder: LINT_TARGET.builder, options: { lintFilePatterns: [`${dir}/**/*.ts`], eslintConfig: `${dir}/eslint.config.js` } });
+  const cwd = angularEslintProject({
+    ...FLAT,
+    'angular.json': JSON.stringify({ projects: { a: { root: 'a', architect: { lint: target('a') } }, b: { root: 'b', architect: { lint: target('b') } } } }),
+    'a/x.ts': '',
+  });
+  const c = ctx(cwd);
+  const all = await planToolRun('eslint', { ...c, project: undefined }, abs(cwd, 'a/x.ts'));
+  assert.ok(all.ok && all.scope === 'project');
+  assert.match(all.fullScanReason ?? '', /different lint options/);
+  const one = await planToolRun('eslint', c, abs(cwd, 'a/x.ts'));
+  assert.ok(one.ok && one.scope === 'changed-files');
+  assert.match(one.plan.command, /--config "a\/eslint\.config\.js"/);
+});
+
+test('ESLint: a folder in the lint patterns covers the files inside it', async () => {
+  const cwd = angularEslintProject({ ...FLAT, ...lintTarget({ lintFilePatterns: ['./src/'] }) });
+  const r = await planToolRun('eslint', ctx(cwd), abs(cwd, 'src/app/a.ts', 'README.md'));
+  assert.ok(r.ok && r.scope === 'changed-files');
+  assert.deepEqual(r.files, abs(cwd, 'src/app/a.ts'));
+});
+
+test('ESLint: "lint" scripts that call eslint directly', async () => {
+  const run = async (lint: string, extra: Record<string, string> = FLAT) => {
+    const cwd = angularEslintProject({ ...extra, 'package.json': JSON.stringify({ scripts: { lint } }) });
+    const r = await planToolRun('eslint', ctx(cwd), abs(cwd, 'src/app/a.ts', 'src/app/a.html', 'README.md'));
+    assert.ok(r.ok);
+    return r.scope === 'changed-files' ? r.plan.command.replace('npx --yes eslint ', '') : `full: ${r.fullScanReason}`;
+  };
+  const eslint8 = { 'node_modules/eslint/package.json': JSON.stringify({ version: '8.57.1' }) };
+  assert.equal(await run('eslint "src/**/*.{ts,html}" "demo/**/*.ts"'), '"src/app/a.ts" "src/app/a.html" --format json');
+  assert.equal(await run('eslint src'), '"src/app/a.ts" "src/app/a.html" --format json');
+  // ESLint skips files without a config itself, just like in a full run.
+  assert.equal(await run('eslint'), '"src/app/a.ts" "src/app/a.html" "README.md" --format json');
+  assert.equal(await run('eslint . --cache --max-warnings 0 -c cfg.js --quiet'), '"src/app/a.ts" "src/app/a.html" "README.md" --config "cfg.js" --quiet --format json');
+  // .eslintrc: --ext says which files a folder means.
+  assert.equal(await run('eslint --ext .ts src', eslint8), '"src/app/a.ts" --ext ".ts" --format json');
+  assert.match(await run('eslint src', eslint8), /^full: .*depends on the \.eslintrc/);
+  assert.match(await run('eslint', eslint8), /^full: .*lists no files/);
+  assert.match(await run('eslint src', { ...eslint8, ...FLAT }), /^full: .*ESLint 8 with eslint\.config/);
+  assert.match(await run('eslint nope'), /^full: .*doesn't exist/);
+  assert.match(await run('eslint src --ignore-path .gitignore'), /^full: .*\.eslintrc format/);
+});
+
+test('lint scripts that need a shell, another program or unknown options are left alone', () => {
+  for (const script of [
+    'eslint src && stylelint src', 'eslint src | tee out', 'eslint $FILES', 'eslint %FILES%', 'cross-env CI=1 eslint src', 'nx lint', 'tslint src',
+    'eslint src/**/*.ts', 'eslint src --fix', 'eslint src -o report.json', 'eslint src --format compact', 'eslint src --rulesdir rules', 'eslint src --config', 'eslint "src', '',
+  ]) {
+    assert.equal(parseEslintScript(script, 'linux').ok, false, script);
+  }
+  // cmd.exe doesn't treat single quotes as quotes.
+  assert.equal(parseEslintScript("eslint 'src/**/*.ts'", 'win32').ok, false);
+  assert.deepEqual(parseEslintScript("npx eslint 'src/**/*.ts' --ext=.ts,.html", 'linux'), {
+    ok: true,
+    script: { patterns: ['src/**/*.ts'], flags: ['--ext', '".ts,.html"'], ext: ['ts', 'html'], legacyOnly: false },
+  });
 });
 
 test('ESLint: too many changed files, --fix, and project-wide tools use the full plan', async () => {

@@ -91,8 +91,9 @@ export function scriptCommand(pm: PackageManager, script: string, args?: string)
   if (!args) {
     return base;
   }
-  // All four managers forward args after `--`.
-  return `${base} -- ${args}`;
+  // Only npm needs `--` before the script's own args. pnpm and Yarn 2+ would pass
+  // it on, and ESLint then takes `--format` for a file name.
+  return pm === 'npm' ? `${base} -- ${args}` : `${base} ${args}`;
 }
 
 /** Build the "install these dev dependencies" hint appropriate to the package manager. */
